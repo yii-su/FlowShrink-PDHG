@@ -12,7 +12,7 @@ import numpy as np
 from scipy.sparse import coo_matrix
 import time
 
-
+@DeprecationWarning
 class MCNFPDHG:
     def __init__(self, dtype=torch.float64):
         self.device = torch.device("cuda:0")
@@ -201,7 +201,7 @@ class MCNFPDHG:
         max_iter=100000,
         tol=1e-2,
         verbose=True,
-        overrelax_rho=1.0,
+        overrelax_rho=0.9,
         check_interval=500,
     ):
         dev = self.device
@@ -257,9 +257,6 @@ class MCNFPDHG:
                 overrelax_rho,
             )
 
-            if it == max_iter - 1:
-                print(f"Max iterations reached, r_p={r_primal:.2e}, r_d={r_dual:.2e}")
-
             if it % check_interval == 0:
                 # residuals
                 with torch.no_grad():
@@ -284,6 +281,9 @@ class MCNFPDHG:
                         f"Converged at iter {it}, r_p={r_primal:.2e}, r_d={r_dual:.2e}"
                     )
                     break
+                
+                if it == max_iter - 1:
+                    print(f"Max iterations reached, r_p={r_primal:.2e}, r_d={r_dual:.2e}")
 
             # shift iteration
             x_prev, X_prev = x_new, X_new

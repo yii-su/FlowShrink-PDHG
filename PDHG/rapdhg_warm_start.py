@@ -1,0 +1,622 @@
+import os
+import sys
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+import torch
+import torch._dynamo
+import numpy as np
+import time
+
+import FlowShrink.utils as utils
+import FlowShrink.shortest_paths_gpu as ws
+torch._dynamo.config.suppress_errors = True  # type: ignore # 避免一些无关警告
+
+class MCNFPDHGWARMSTART:
+    def __init__(self, dtype=torch.float64):
+        self.device = torch.device("cuda:0")
+        self.dtype = dtype
+        self.weight_update_scaling=torch.tensor(0.4,device=self.device)
+        
+    def create_data(self, num_nodes, k, num_commodities, seed=1):
+        self.N = num_nodes
+        self.K = num_commodities
+        device = self.device
+        dtype = self.dtype
+        if dtype == torch.float64:
+            npdtype = np.float64
+        else:
+            npdtype = np.float32
+
+        # adjacency and incidence
+        W_adj = utils.create_base_network(self.N, k, seed)
+        W_adj = utils.ensure_weak_connectivity(W_adj, seed)
+        A_inc_np, p_np = utils.adjacency_to_incidence(W_adj)  # (N, M)
+        commodities = utils.create_commodities(W_adj, self.K, 10.0, seed)
+        self.W_adj = torch.tensor(W_adj, dtype=dtype, device=device)
+        del W_adj
+
+        # capacities
+        c_np = utils.generate_capacity_constraints(
+            A_inc_np, commodities, 1.0, 5.0, seed=seed
+        )
+        self.c = torch.from_numpy(c_np.astype(npdtype)).to(self.device)
+        A_inc = torch.from_numpy(A_inc_np)
+        del A_inc_np
+
+        # argmin 找到每列最小值的索引（即 -1 所在的行索引）
+        self.edges_src = torch.argmin(A_inc, dim=0).to(device)
+        # argmax 找到每列最大值的索引（即 1 所在的行索引）
+        self.edges_dst = torch.argmax(A_inc, dim=0).to(device)
+        self.M = A_inc.shape[1]
+        del A_inc
+
+        # edge cost
+        p = torch.from_numpy(p_np.astype(npdtype)).to(self.device)
+        del p_np
+
+        # W, d
+        W_scale = 300.0
+        # self.W已经乘了W_scale
+        self.W = (
+            torch.from_numpy(
+                utils.generate_weight(self.K, dimtype="vector", seed=seed) * W_scale
+            )
+            .to(self.device)
+            .to(dtype)
+        )
+        commodity_src = [c[0] for c in commodities]
+        commodity_dst = [c[1] for c in commodities]
+        demands = [c[2] for c in commodities]
+        self.d = torch.tensor(demands, dtype=dtype, device=self.device)
+        # tensors used as indices must be long, int, byte or bool tensors
+        self.k_src = torch.tensor(commodity_src, dtype=torch.long, device=self.device)
+        self.k_dst = torch.tensor(commodity_dst, dtype=torch.long, device=self.device)
+        del commodity_src, commodity_dst, demands, W_scale
+
+        # keep p (M) on device
+        self.p = p
+
+        # f_mat (N,K) small-ish dense (-1,0,1)
+        f_list = []
+        for kk in range(self.K):
+            f_np = np.zeros(self.N, dtype=npdtype)
+            s_idx, t_idx = commodities[kk][0], commodities[kk][1]
+            f_np[s_idx] = -1.0
+            f_np[t_idx] = 1.0
+            f_list.append(torch.from_numpy(f_np))
+        self.f_mat = torch.stack(f_list, dim=1).to(self.device)
+
+        return self.N, self.M
+
+    def pdhg_step_fn(
+        self, x_prev, X_prev, Y, x_bar, X_bar, sigma, tau, K, M, overrelax_rho
+    ):
+        '''
+        引入对角预条件的 PDHG 迭代步骤
+        传入的 sigma 和 tau 是动态标量，实际步长 = 标量 * 预条件对角阵
+        1. Dual Update: Y_new = Y + sigma * (A(x_bar) - S(X_bar))
+           - 这里的 A(x_bar) 和 S(X_bar) 分别是线性算子作用于 x_bar 和 X_bar。
+           - sigma 是 dual 步长。
+        2. Primal Update:
+            - v = (x_prev - tau * Aᵀ(Y_new)).reshape(M, K) - tau * p.unsqueeze(1)
+            这里 Aᵀ 是 A 的转置算子，作用于 Y_new。
+            tau 是 primal 步长。
+        3. 计算相对残差，如果满足条件（大于0）则重启（restart）清除动量，即将 x_bar 和 X_bar 直接设置为当前的 x_new 和 X_new。
+            否则正常外推
+        4. 更新变量并返回，若发生restart，则返回当前迭代数以供外部记录；否则返回 -1 表示正常迭代。
+                 
+        '''
+        
+        # dual update,explicit,prox is here
+        Y_new = Y + sigma*self.Sigma * (self.A_matvec(x_bar) - self.S_matvec(X_bar))
+
+        # primal update
+        # tau_x是综合步长，包含了标量 tau 和 x 变量的预条件 Tx
+        tau_x=tau*self.Tx
+        v = (x_prev - tau_x * self.AT_matvec(Y_new)).reshape(M, K) - tau_x * self.p.unsqueeze(1)
+        # x update as projection
+        x_new = self.proj(v, self.c)
+        # X update as proximal operator
+        # 使用对角预条件TX
+        tau_X=tau*self.TX # N,K
+        X_new = self.f1_prox(X_prev + tau_X * self.ST_matvec(Y_new), tau_X)
+        
+        # 外推（动量）
+        x_bar = (1 + overrelax_rho) * x_new - overrelax_rho * x_prev
+        X_bar = (1 + overrelax_rho) * X_new - overrelax_rho * X_prev
+
+        return x_new, X_new, Y_new, x_bar, X_bar#, -1
+
+    # -------------------------
+    # 矩阵-向量接口（稀疏化）
+    # -------------------------
+    def A_matvec(self, x):
+        flow = x.view(self.M, self.K)
+        # 初始化结果 (N, K)
+        div = torch.zeros((self.N, self.K), device=x.device, dtype=x.dtype)
+        #index_add_采用原子加法，顺序随机，浮点数加法不满足严格结合律，每次产生的机器级舍入误差不同，导致每次运行结果略有不同，但整体趋势和收敛性不受影响
+        div.index_add_(0, self.edges_dst, flow)
+        div.index_add_(0, self.edges_src, -flow)
+        return div.reshape(self.N * self.K)
+
+    def AT_matvec(self, y):
+        potentials = y.view(self.N, self.K)
+        # tension: (M, K)
+        tension = potentials[self.edges_dst] - potentials[self.edges_src]
+        return tension.reshape(self.M * self.K)
+
+    def S_matvec(self, X):
+        K, N = self.K, self.N
+        # pytorch的广播机制用于标量*向量时：
+        # f_mat为N×K矩阵，此处操作应为对f_mat的每一列，用标量X_k去乘
+        # 正确方法应为将X广播为1行K列，对应f_mat的K列，每一列一个标量与该列做乘法（列线性变换），即X_col = X.unsqueeze(0)
+        # 或直接省略unsqueeze，运算符*会触发pytorch的自动标量乘广播
+        # 此处X_col = X.unsqueeze(1)没有报错，是因为测试数据中N==K，掩盖了维度的不匹配
+        blocks = self.f_mat * X  # N x K
+        return blocks.reshape(N * K)
+
+    def ST_matvec(self, Y):
+        K, N = self.K, self.N
+        Y_mat = Y.view(N, K)
+        return torch.sum(self.f_mat * Y_mat, dim=0)#N,K -> K
+    
+    def K_matvec(self, x, X):
+        """
+        前向算子 K 作用于原始变量 (x, X)
+        数学定义: K[x; X] = A(x) - S(X)
+        返回: 维度为 (N * K,) 的张量 (与 Y 维度一致)
+        """
+        return self.A_matvec(x) - self.S_matvec(X)
+    
+    def KT_matvec(self, Y):
+        """
+        伴随算子 K^T 作用于对偶变量 Y
+        数学定义: K^T Y = [A^T(Y); -S^T(Y)]
+        返回: 一个元组 (KT_Y_x, KT_Y_X)，分别对应 x 和 X 的维度
+              KT_Y_x: (M * K,)
+              KT_Y_X: (K,)
+        """
+        return self.AT_matvec(Y), -self.ST_matvec(Y)
+
+    def _setup_preconditioners(self):
+        """
+        根据 Pock-Chambolle 理论，计算对角预条件矩阵
+        这使得预处理后的算子范数 ||K|| <= 1 严格成立，无需再做幂迭代估计。
+        """
+        N, K = self.N, self.K
+        device = self.device
+        
+        # 1. 计算对偶变量 Y 的预条件 (Sigma)
+        # Y 对应的约束矩阵行绝对值和 = 节点的度数 (in+out) + f_mat的绝对值
+        # edges_src 和 edges_dst 记录了每条边的起点和终点
+        node_degrees = torch.bincount(self.edges_src, minlength=N) + \
+                       torch.bincount(self.edges_dst, minlength=N)
+        
+        # Sigma_inv shape: (N, K)
+        Sigma_inv = node_degrees.unsqueeze(1).float() + torch.abs(self.f_mat)
+        # 展平为 (N*K) 以匹配 Y
+        self.Sigma = (1.0 / Sigma_inv).reshape(N * K).to(device)
+
+        # 2. 计算原始变量 X 的预条件 (TX)
+        # X 对应的约束矩阵列绝对值和 = f_mat的绝对值
+        # TX_inv = torch.abs(self.f_mat)
+        # # 防止除以 0 (有些节点不是commodity的起终点)
+        # TX_inv = torch.clamp(TX_inv, min=1.0)
+        self.TX = 0.5
+
+        # 3. 计算原始变量 x 的预条件 (Tx)
+        # x 对应的约束矩阵列绝对值和 = 2 (每条边一个+1起点，一个-1终点)
+        # \mathcal(A) 是线性算子之一，不是图的关联矩阵A_inc或邻接矩阵A。它的每列有且仅有一个 +1 和一个 -1，所以列绝对值和恒为 2。
+        # 因为所有边都是 2，我们可以直接使用标量 0.5 来加速计算，不占用显存
+        self.Tx = 0.5
+
+    # -------------------------
+    # PDHG solver with automated tau/sigma tuning and relaxation theta
+    # -------------------------
+    def pdhg_solve(
+        self,
+        x0,
+        X0,
+        Y0,
+        tau=None,
+        sigma=None,
+        max_iter=200000,
+        tol=1e-2,
+        verbose=True,
+        overrelax_rho=1.0,
+        check_interval=300,
+    ):
+        device = self.device
+        x = x0.to(device)
+        X = X0.to(device)
+        
+        # ensure data on device
+        self.p = self.p.to(device)
+        self.c = self.c.to(device)
+        self.d = self.d.to(device)
+        self.W = self.W.to(device)
+        self.f_mat = self.f_mat.to(device)
+        
+        self._setup_preconditioners()
+        eta =torch.tensor(0.95, device=device)
+        pweight = torch.tensor(1.0,device=device)
+        tau = eta / pweight
+        sigma = eta * pweight
+
+        Y = Y0.to(device).clone()
+        x_prev = x.clone()
+        X_prev = X.clone()
+        x_bar = x.clone()
+        X_bar = X.clone()    
+
+        best_residual=float('inf')
+        last_restart_iter=0
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        t0 = time.time()
+        
+
+        for it in range(max_iter):
+            x_new, X_new, Y_new, x_bar, X_bar = self.pdhg_step_fn(
+                x_prev,
+                X_prev,
+                Y,
+                x_bar,
+                X_bar,
+                sigma,
+                tau,
+                self.K,
+                self.M,
+                overrelax_rho
+            )
+            if it == max_iter - 1:
+                print(f"Max iterations reached, r_p={r_primal:.2e}, r_d={r_dual:.2e}, last_restart_iter={last_restart_iter}")  # noqa: F821
+
+            if it % check_interval == 0:
+                # residuals
+                with torch.no_grad():
+                    # 1. 残差计算
+                    r_primal_vec = self.K_matvec(x_new, X_new)
+                    r_primal=torch.norm(r_primal_vec)
+                    
+                    dY=Y_new - Y
+                    KTY_dx, KTY_dX = self.KT_matvec(dY)
+                    dx=x_new - x_prev
+                    dX=X_new - X_prev
+                    r_dual_x_vec=(dx/tau)+KTY_dx
+                    r_dual_X_vec=(dX/tau)+KTY_dX
+                    r_dual_square=torch.sum(r_dual_x_vec**2)+torch.sum(r_dual_X_vec**2)
+                    r_dual=torch.sqrt(r_dual_square)
+                    
+                    rp_val = r_primal.item()
+                    rd_val = r_dual.item()
+                    current_residual = max(rp_val,rd_val)
+                    
+                    #允许残差微小反弹，反弹过大则重置动量
+                    if current_residual> best_residual*1.05:
+                        last_restart_iter=it
+                        # 重置外推点 (打断动量)
+                        x_bar = x_new.clone()
+                        X_bar = X_new.clone()
+                        best_residual=current_residual
+                        # 重置 primal-dual 平衡权重，有助于脱离当前死角
+                        # pweight = torch.tensor(1.0, device=device)
+                    else:
+                        # 只有真正下降了才更新 best_residual
+                        if current_residual<best_residual:
+                            best_residual=current_residual
+                    # 3. 更新 tau, sigma 和 pweight
+                    tau, sigma, pweight = self.weight_update(
+                        r_primal, r_dual, pweight, eta, tau, tol
+                    )
+                    
+
+                if verbose:
+                    print(
+                        f"Iter {it:6d} | r_p={r_primal:.2e} | r_d={r_dual:.2e} | pweight={pweight} | last_restart_iter={last_restart_iter}"
+                    )
+
+                if (rp_val < tol) and (rd_val < tol):
+                    print(
+                        f"Converged at iter {it}, r_p={r_primal:.2e}, r_d={r_dual:.2e}"
+                    )
+                    break
+
+            # 变量更新
+            x_prev, X_prev = x_new, X_new
+            Y = Y_new
+
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        if verbose:
+            print(f"PDHG total time: {time.time() - t0:.4f} s")
+        return x_new, X_new, Y_new
+
+    def weight_update(self, r_primal, r_dual, pweight, eta, tau, tol):
+        #接近收敛时保持当前权重，避免震荡
+        if r_primal < 3.0 * tol and r_dual < 3.0 * tol:
+            return tau, eta * pweight, pweight
+        scaling = self.weight_update_scaling
+        ratio = r_primal / (r_dual + 1e-12)
+        log_p = torch.log(pweight)
+        cond1 = ratio > 1.25
+        cond2 = ratio < 0.8
+        change = torch.where(
+            cond1,
+            scaling,
+            torch.where(cond2, -scaling, torch.tensor(0.0, device=self.device)),
+        )
+        pweight_new = torch.exp(log_p + change)
+        pweight_new = torch.clamp(pweight_new, 1e-5, 1e5)
+        tau_new = eta / pweight_new
+        sigma_new = eta * pweight_new
+        return tau_new, sigma_new, pweight_new
+    
+    # prox functions
+    def f1_prox(self, X_tilde, tau):
+        return (X_tilde + 2.0 * tau * self.W * self.d) / (1.0 + 2.0 * tau * self.W)
+
+    def proj(self, U, c):
+        """
+        Active Set 策略：只对违反容量约束的行进行 Sort 和精确投影。
+        保持了数学的精确性（收敛快），同时避免了大量的无效计算（速度快）。
+        """
+        # 1. 基础处理：任何流量不能为负
+        # U (M, K)
+        U_clamped = torch.clamp(U, min=0.0)
+
+        # 2. 计算每条边的总流量
+        row_sum = U_clamped.sum(dim=1)
+
+        # 3. 找出坏边（Active Constraints）：总流量超过容量 c 的边
+        # c 是 (M,)
+        mask = row_sum > c
+
+        # --- 快速路径 ---
+        # 如果没有任何边拥堵，直接返回
+        if not mask.any():
+            return U_clamped.reshape(self.M * self.K)
+
+        # --- 慢速路径只针对坏边 ---
+        # 提取坏边的容量和流量
+        # c_active: (N_active, )
+        # U_active: (N_active, K)
+        c_active = c[mask]
+        U_active = U_clamped[mask]
+
+        # 只对 mask 选出来的这部分数据进行Sort
+        # 这里的计算量从 M * K log K 降到了 N_active * K log K
+        U_sorted, _ = torch.sort(U_active, dim=1, descending=True)
+
+        # 单纯形投影逻辑
+
+        # 计算前缀和 cumsum
+        cssv = torch.cumsum(U_sorted, dim=1) - c_active.unsqueeze(1)
+
+        # 生成对应的除数 range: [1, 2, 3, ..., K]
+        # 注意：为了防止 shape 广播错误，一定要注意维度
+        arange_k = torch.arange(1, self.K + 1, device=U.device, dtype=U.dtype)
+
+        # 计算 rho 的候选值
+        cond = U_sorted - cssv / arange_k > 0.0
+
+        # 找到满足条件的最大索引 rho
+        # cond 是 bool，转 float 算 sum 得到满足条件的个数，减 1 得到下标
+        rho = cond.sum(dim=1, keepdim=True).long() - 1
+
+        # 获取对应的 theta (阈值)
+        # gather 用于从 active 的 cssv 中取对应 rho 位置的值
+        theta = torch.gather(cssv, 1, rho) / (rho.float() + 1)
+
+        # 执行投影：w = max(u - theta, 0)
+        w_active = torch.clamp(U_active - theta, min=0.0)
+
+        # 结果写回
+        # 将计算好的拥堵边投影结果写回大矩阵
+        # Clone 是为了不破坏原计算图的 Leaf（视具体 Autograd 需求，但在 PDHG 这种 volatile 上下文中通常是安全的）
+        U_out = U_clamped.clone()
+        U_out[mask] = w_active
+
+        return U_out.reshape(self.M * self.K)
+
+    def make_initials(self, warm_start=True):
+        # 0. 基础全零初始化 (以防 W_adj 未准备好)
+        if self.W_adj is None and warm_start:
+            print("Warning: W_adj is None, falling back to cold start.")
+            return self._generate_cold_start()
+
+        # 1. 根据模式分发
+        if warm_start:
+            # return self._generate_warm_start()
+            return self._generate_mwu_warm_start()
+        else:
+            return self._generate_cold_start()
+
+    def _generate_cold_start(self):
+        """
+        Cold Start策略：
+        对应原代码中 x0=None, X0=None 的情况。
+        不运行 APSP，不进行路径追踪。
+        x0 = 0
+        X0 = 0
+        Y0 = -kappa * (A(x0) - S(X0)) => 0
+        """
+        device = self.device
+        dtype = self.dtype
+        
+        # 1. 初始化 x0 (全0)
+        x0 = torch.zeros(self.M * self.K, device=device, dtype=dtype)
+        
+        # 2. 初始化 X0 (全0)
+        X0 = torch.zeros(self.K, device=device, dtype=dtype)
+        
+        # 3. 初始化 Y0
+        # 因为 x=0, X=0，所以 rY=0，进而 Y=0。
+        # Y (N*K)
+        Y0 = torch.zeros(self.N * self.K, device=device, dtype=dtype)
+
+        return x0, X0, Y0
+
+    def _generate_mwu_warm_start(self, batches=10):
+        device = self.device
+        dtype = self.dtype
+        K, M, N = self.K, self.M, self.N
+        
+        k_src, k_dst = self.k_src, self.k_dst
+        demands, capacities = self.d, self.c
+        base_cost = self.p 
+        
+        # [优化1] 预分配结果容器
+        x_total = torch.zeros((M, K), dtype=dtype, device=device)
+        
+        # [优化2] 缓存边的负载 (M,)，避免每轮对 (M, K) 做 sum(dim=1)
+        # 用 float32 累加防止溢出精度问题，最后再转回 dtype
+        current_edge_loads = torch.zeros(M, dtype=torch.float32, device=device) 
+        current_edge_weights = base_cost.clone()
+        
+        # 预计算每轮流量
+        chunk_demands = demands / batches
+
+        # Edge lookup: (N, N) -> edge_index
+        edge_lookup = torch.full((N, N), -1, dtype=torch.long, device=device)
+        edge_lookup[self.edges_src, self.edges_dst] = torch.arange(M, device=device)
+
+        # 预分配 Buffer，避免循环内重复 malloc
+        adj_matrix = torch.full((N, N), float('inf'), dtype=dtype, device=device)
+        # adj_matrix.fill_diagonal_(0.0) # 放到循环里一起做
+
+        last_D = None
+        if self.W_adj is not None:
+            del self.W_adj
+            self.W_adj = None
+
+        # 循环不变量：源节点列表不需要在循环里 clone
+        # 但我们需要追踪的 curr_nodes 会变，所以只在循环开始初始化
+        
+        # 预先生成 mask 容器
+        active_mask_buffer = torch.ones(K, dtype=torch.bool, device=device)
+
+        for b in range(batches):
+            # --- A. 重建邻接矩阵 ---
+            # 直接赋值，比 fill + fill_diagonal 略快，利用广播
+            adj_matrix.fill_(float('inf'))
+            adj_matrix.diagonal().fill_(0.0) 
+            adj_matrix[self.edges_src, self.edges_dst] = current_edge_weights
+
+            # --- B. 运行 APSP ---
+            # 假设返回 (Distance, Predecessors, _)
+            # P[src, dst] = predecessor of dst on path from src
+            D, P, _ = ws.parallel_bellman_ford_gpu(adj_matrix, dtype=dtype)
+            last_D = D
+
+            # --- C. 路径追踪 (反向回溯: DST -> SRC) ---
+            # 重置追踪状态
+            curr_nodes = k_dst.clone() 
+            active_mask_buffer.fill_(True)
+            active_mask = active_mask_buffer # 引用
+
+            # 提取当前批次的需求量 (避免循环内索引)
+            # chunks = chunk_demands # 也是 Tensor (K,)
+
+            for _ in range(N):
+                # 1. 检查是否抵达源点 (原地操作减少内存开销)
+                # arrived = (curr_nodes == k_src)
+                # active_mask &= (~arrived)
+                # 优化写法：仅对 active 的进行检查
+                
+                # 这里的逻辑是：如果是 active 且 node == src，则设为 inactive
+                # 使用 where 或者 直接索引更新
+                reached_src = (curr_nodes == k_src)
+                active_mask.masked_fill_(reached_src, False)
+
+                if not active_mask.any():
+                    break
+                
+                # 2. 查找前驱节点 P[k_src, curr_nodes]
+                # 只需计算 active 部分，减少索引开销
+                # 但为了利用 P 的连续内存，全量索引可能比 mask 后索引更快（取决于 K 大小）
+                # 这里保持全量索引，但在 edge_ids 处过滤
+                prev_nodes = P[k_src, curr_nodes]
+
+                # 3. 查找边 ID
+                edge_ids = edge_lookup[prev_nodes, curr_nodes]
+                
+                # 4. 确定有效步
+                # valid_step = active_mask & (edge_ids != -1) & (prev_nodes != -1)
+                # 这里 P 为 -1 意味着不可达 (假设ws库行为)
+                # 组合判断逻辑，减少中间变量
+                valid_step = active_mask & (edge_ids >= 0) & (prev_nodes >= 0)
+
+                if not valid_step.any():
+                    break
+                
+                # 5. [核心优化] 直接累加到 x_total 和 current_edge_loads
+                # 避免创建 temp_x_batch
+                
+                # 获取 indices
+                valid_k_indices = torch.nonzero(valid_step, as_tuple=True)[0]
+                valid_e_indices = edge_ids[valid_step]
+                flow_values = chunk_demands[valid_step]
+
+                # 更新总流矩阵 (使用 index_put_ accumulate=True)
+                # x_total[valid_e_indices, valid_k_indices] += flow_values
+                x_total.index_put_((valid_e_indices, valid_k_indices), flow_values, accumulate=True)
+
+                # [优化点] 同步更新边负载缓存，避免 step F 的 sum(dim=1)
+                # current_edge_loads[valid_e_indices] += flow_values
+                current_edge_loads.index_put_((valid_e_indices,), flow_values.float(), accumulate=True)
+
+                # 6. 移动节点
+                curr_nodes[valid_step] = prev_nodes[valid_step]
+
+            # --- D. 拥塞感知更新 (MWU) ---
+            if b < batches - 1:
+                # [优化] 直接使用缓存的 edge_loads，复杂度 O(M) 而非 O(M*K)
+                # congestion = current_edge_loads / (capacities + 1e-6)
+                
+                # 合并计算步骤减少 kernel launches
+                # penalty = 1.0 + 2.0 * relu(load/cap - 1.0)
+                # weight = base * penalty
+                
+                # 利用 JIT friendly 的写法 (虽然这里没开 JIT)
+                congestion_ratio = current_edge_loads / (capacities + 1e-6)
+                overload = torch.relu_(congestion_ratio - 1.0) # In-place relu
+                
+                # 向量化计算新权重
+                penalty_factor = overload # 复用内存
+                penalty_factor.mul_(2.0).add_(1.0) # 1 + 2 * overload
+                
+                # update weights
+                current_edge_weights = base_cost * penalty_factor
+                # 确保数值稳定性 (max 是必要的，虽然理论上 penalty >= 1)
+                current_edge_weights.max(base_cost) 
+
+        # --- E. 结果组装 ---
+        x_final = x_total.mul_(0.9) # In-place mul
+        X_final = demands * 0.9
+
+        # --- F. Dual 初始化 ---
+        # 确保 last_D 存在
+        if last_D is None: 
+            # Fallback for batches=0 case
+             D, _, _ = ws.parallel_bellman_ford_gpu(adj_matrix, dtype=dtype)
+             last_D = D
+             
+        # Y[u, k] ~ dist(u, k_dst)
+        # last_D: (N, N), k_dst: (K,)
+        # result: (N, K)
+        Y_matrix = last_D[:, k_dst] 
+        
+        # 处理 Inf
+        finite_mask = torch.isfinite(Y_matrix)
+        if finite_mask.any():
+            max_val = Y_matrix[finite_mask].max()
+            # 使用 where 填充
+            Y_matrix = torch.where(finite_mask, Y_matrix, max_val * 2.0)
+        else:
+            Y_matrix.zero_()
+        
+        #return x_final.reshape(-1), X_final, Y_matrix.reshape(-1)
+        # DUAL ONLY INIT TEST
+        #return torch.zeros_like(x_final.reshape(-1),device=device), torch.zeros_like(X_final,device=device), Y_matrix.reshape(-1)
+        #PRIMAL ONLY INIT TEST
+        return x_final.reshape(-1), X_final, torch.zeros_like(Y_matrix.reshape(-1),device=device)

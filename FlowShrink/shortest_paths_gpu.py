@@ -6,6 +6,12 @@ def gpu_timer(func):
     GPU 性能测试装饰器
     测量：GPU执行时间、迭代次数
     """
+    stats = {
+        'total_calls': 0,
+        'total_time_ms': 0.0,
+        'total_iterations': 0,
+        'call_times': []  # 存储每次调用时间
+    }
     @wraps(func)
     def wrapper(*args, **kwargs):
         # 确保之前的 GPU 操作完成
@@ -28,7 +34,12 @@ def gpu_timer(func):
         # 计算执行时间（毫秒）
         gpu_time = start_event.elapsed_time(end_event)
         
-        # 打印性能报告
+        # 更新统计信息
+        stats['total_calls'] += 1
+        stats['total_time_ms'] += gpu_time
+        stats['call_times'].append(gpu_time)
+        
+        # 打印单次性能报告
         print("\n" + "="*60)
         print(f"函数: {func.__name__}")
         print("="*60)
@@ -39,12 +50,51 @@ def gpu_timer(func):
             D, P, iterations = result
             print(f"迭代次数: {iterations}")
             print(f"平均每轮时间: {gpu_time/iterations:.2f} ms")
-            print("="*60 + "\n")
-            return D, P, iterations
-        else:
-            print("="*60 + "\n")
-            return result
+        
+        # 打印累计统计
+        print("-"*40)
+        print(f"累计调用次数: {stats['total_calls']}")
+        print(f"累计总时间: {stats['total_time_ms']:.2f} ms ({stats['total_time_ms']/1000:.4f} s)")
+        print(f"平均每次时间: {stats['total_time_ms']/stats['total_calls']:.2f} ms")
+        
+        if stats['total_iterations'] > 0:
+            print(f"累计迭代次数: {stats['total_iterations']}")
+            print(f"累计平均每轮时间: {stats['total_time_ms']/stats['total_iterations']:.2f} ms")
+        print("="*60 + "\n")
+        
+        # 提供获取统计信息的方法
+        if hasattr(wrapper, 'stats'):
+            wrapper.stats = stats
+        
+        return result
     
+    def get_stats():
+        """获取当前统计信息"""
+        return stats.copy()
+    
+    def reset_stats():
+        """重置统计信息"""
+        stats.update({
+            'total_calls': 0,
+            'total_time_ms': 0.0,
+            'total_iterations': 0,
+            'call_times': []
+        })
+    
+    def print_summary():
+        """打印统计摘要"""
+        print("\n" + "="*60)
+        print(f"函数 {func.__name__} 性能统计摘要")
+        print("="*60)
+        print(f"总调用次数: {stats['total_calls']}")
+        print(f"总执行时间: {stats['total_time_ms']:.2f} ms ({stats['total_time_ms']/1000:.4f} s)")
+        print(f"平均每次时间: {stats['total_time_ms']/max(stats['total_calls'], 1):.2f} ms")
+        print("="*60)
+    
+    wrapper.get_stats = get_stats
+    wrapper.reset_stats = reset_stats
+    wrapper.print_summary = print_summary
+    wrapper.stats = stats
     return wrapper
 
 # GPU-based min-plus matrix multiplication

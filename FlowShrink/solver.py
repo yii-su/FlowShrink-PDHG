@@ -84,7 +84,7 @@ def solve_mcnf_cvxpy(A, c, commodities, capacity=None, solver='SCS',W=None):
         'solver_used': problem.solver_stats.solver_name
     }
     
-@cpu_timer
+# @cpu_timer
 def solve_mcnf_cvxpy_cost(A, p, commodities, capacity=None, solver='SCS', W=None, verbose=True, mode='penalty', w_scale=1.0):
     """
     使用 CVXPY 求解多商品网络流问题（baseline）
@@ -206,22 +206,24 @@ def solve_mcnf_cvxpy_cost(A, p, commodities, capacity=None, solver='SCS', W=None
 
     # ------------- safe solver config (prevent solver hang) ---------------
     solve_opts = dict()
+    max_iters=20000
+    eps=1e-4
     if solver.upper() == 'SCS':
-        solve_opts = dict(max_iters=5000, eps=1e-4)
+        solve_opts = dict(max_iters=max_iters, eps=eps)
         solver_used = cp.SCS
     elif solver.upper() == 'ECOS':
         solver_used = cp.ECOS
     elif solver.upper() == 'OSQP':
         solver_used = cp.OSQP
-        solve_opts = dict(max_iter=5000, eps_abs=1e-4, eps_rel=1e-4)
+        solve_opts = dict(max_iter=max_iters, eps_abs=eps, eps_rel=eps)
     elif solver.upper() == 'CLARABEL':
         solver_used = cp.CLARABEL
-        solve_opts = dict(max_iter=5000, tol_gap_abs=1e-4)
+        solve_opts = dict(max_iter=max_iters, tol_gap_abs=eps)
     else:
         solver_used = cp.SCS
-        solve_opts = dict(max_iters=5000, eps=1e-4)
+        solve_opts = dict(max_iters=max_iters, eps=eps)
 
-    prob.solve(solver=solver_used, verbose=verbose, **solve_opts)
+    prob.solve(solver=solver_used,verbose=verbose, **solve_opts)
 
     return dict(
         mode=mode,
@@ -230,10 +232,10 @@ def solve_mcnf_cvxpy_cost(A, p, commodities, capacity=None, solver='SCS', W=None
         x=x.value,
         X=X.value,
         solver=str(solver_used),
-        solver_stats=prob.solver_stats
+        solve_time=prob.solver_stats.solve_time
     )
    
-@cpu_timer 
+# @cpu_timer 
 def solve_mcnf_gurobi_cost(A, p, commodities, capacity=None, solver='GUROBI', W=None, verbose=True, mode='penalty', w_scale=1.0):
     """
     使用 Gurobi (gurobipy) 求解多商品网络流问题 (New Baseline)
