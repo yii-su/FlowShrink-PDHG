@@ -380,11 +380,15 @@ class MCNFPDHGWARMSTART:
         tau=None,
         sigma=None,
         max_iter=200000,
-        tol=1e-2,
+        tol=1e-4,
         verbose=True,
         overrelax_rho=1.0,
         check_interval=300,
+        residual_mode="rel",
     ):
+        if residual_mode not in {"abs", "rel"}:
+            raise ValueError("residual_mode must be 'abs' or 'rel'")
+
         device = self.device
         x = x0.to(device)
         X = X0.to(device)
@@ -410,6 +414,11 @@ class MCNFPDHGWARMSTART:
 
         best_residual=float('inf')
         last_restart_iter=0
+        converged = False
+        last_rp_val = float("nan")
+        last_rd_val = float("nan")
+        last_rp_rel_val = float("nan")
+        last_rd_rel_val = float("nan")
         if device.type == "cuda":
             torch.cuda.synchronize()
         t0 = time.time()
@@ -428,14 +437,15 @@ class MCNFPDHGWARMSTART:
                 self.M,
                 overrelax_rho
             )
-            if it == max_iter - 1:
-                print(f"Max iterations reached, r_p={r_primal:.2e}, r_d={r_dual:.2e}, last_restart_iter={last_restart_iter}")  # noqa: F821
 
             if it % check_interval == 0:
                 # residuals
                 with torch.no_grad():
                     # 1. 残差计算
-                    r_primal_vec = self.K_matvec(x_new, X_new)
+                    A_x = self.A_matvec(x_new)
+                    S_X = self.S_matvec(X_new)
+                    S_d = self.S_matvec(self.d)
+                    r_primal_vec = A_x - S_X
                     r_primal=torch.norm(r_primal_vec)
                     
                     dY=Y_new - Y
@@ -446,10 +456,48 @@ class MCNFPDHGWARMSTART:
                     r_dual_X_vec=(dX/tau)+KTY_dX
                     r_dual_square=torch.sum(r_dual_x_vec**2)+torch.sum(r_dual_X_vec**2)
                     r_dual=torch.sqrt(r_dual_square)
+
+                    one = torch.tensor(1.0, device=device, dtype=r_primal.dtype)
+                    r_primal_den = torch.maximum(
+                        torch.maximum(torch.maximum(one, torch.norm(A_x)), torch.norm(S_X)),
+                        torch.norm(S_d),
+                    )
+                    r_primal_rel = r_primal / r_primal_den
+
+                    KTY_norm = torch.sqrt(torch.sum(KTY_dx**2) + torch.sum(KTY_dX**2))
+                    primal_tau_norm = torch.sqrt(
+                        torch.sum((x_new / tau) ** 2) + torch.sum((X_new / tau) ** 2)
+                    )
+                    p_norm = torch.norm(self.p) * torch.sqrt(
+                        torch.tensor(float(self.K), device=device, dtype=r_primal.dtype)
+                    )
+                    r_dual_den = torch.maximum(
+                        torch.maximum(torch.maximum(one, primal_tau_norm), KTY_norm),
+                        p_norm,
+                    )
+                    r_dual_rel = r_dual / r_dual_den
                     
                     rp_val = r_primal.item()
                     rd_val = r_dual.item()
-                    current_residual = max(rp_val,rd_val)
+                    rp_rel_val = r_primal_rel.item()
+                    rd_rel_val = r_dual_rel.item()
+                    last_rp_val = rp_val
+                    last_rd_val = rd_val
+                    last_rp_rel_val = rp_rel_val
+                    last_rd_rel_val = rd_rel_val
+
+                    if residual_mode == "rel":
+                        r_primal_check = r_primal_rel
+                        r_dual_check = r_dual_rel
+                        rp_check_val = rp_rel_val
+                        rd_check_val = rd_rel_val
+                    else:
+                        r_primal_check = r_primal
+                        r_dual_check = r_dual
+                        rp_check_val = rp_val
+                        rd_check_val = rd_val
+
+                    current_residual = max(rp_check_val, rd_check_val)
                     
                     #允许残差微小反弹，反弹过大则重置动量
                     if current_residual> best_residual*1.05:
@@ -466,25 +514,44 @@ class MCNFPDHGWARMSTART:
                             best_residual=current_residual
                     # 3. 更新 tau, sigma 和 pweight
                     tau, sigma, pweight = self.weight_update(
-                        r_primal, r_dual, pweight, eta, tau, tol
+                        r_primal_check, r_dual_check, pweight, eta, tau, tol
                     )
                     
 
                 if verbose:
                     print(
-                        f"Iter {it:6d} | r_p={r_primal:.2e} | r_d={r_dual:.2e} | pweight={pweight} | last_restart_iter={last_restart_iter}"
+                        f"Iter {it:6d} | r_p={r_primal:.2e} | r_d={r_dual:.2e} | "
+                        f"r_p_rel={r_primal_rel:.2e} | r_d_rel={r_dual_rel:.2e} | "
+                        f"mode={residual_mode} | pweight={pweight} | "
+                        f"last_restart_iter={last_restart_iter}"
                     )
 
-                if (rp_val < tol) and (rd_val < tol):
-                    print(
-                        f"Converged at iter {it}, r_p={r_primal:.2e}, r_d={r_dual:.2e}"
-                    )
+                if (rp_check_val < tol) and (rd_check_val < tol):
+                    if residual_mode == "rel":
+                        print(
+                            f"Converged at iter {it}, r_p_rel={r_primal_rel:.2e}, "
+                            f"r_d_rel={r_dual_rel:.2e}, r_p={r_primal:.2e}, "
+                            f"r_d={r_dual:.2e}"
+                        )
+                    else:
+                        print(
+                            f"Converged at iter {it}, r_p={r_primal:.2e}, "
+                            f"r_d={r_dual:.2e}, r_p_rel={r_primal_rel:.2e}, "
+                            f"r_d_rel={r_dual_rel:.2e}"
+                        )
+                    converged = True
                     break
 
             # 变量更新
             x_prev, X_prev = x_new, X_new
             Y = Y_new
 
+        if not converged:
+            print(
+                f"Max iterations reached, r_p={last_rp_val:.2e}, "
+                f"r_d={last_rd_val:.2e}, r_p_rel={last_rp_rel_val:.2e}, "
+                f"r_d_rel={last_rd_rel_val:.2e}, last_restart_iter={last_restart_iter}"
+            )
         if device.type == "cuda":
             torch.cuda.synchronize()
         if verbose:

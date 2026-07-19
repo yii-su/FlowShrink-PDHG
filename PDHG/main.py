@@ -5,7 +5,7 @@ Examples:
     python PDHG/main.py --N 1000 --k 20 --K 500 --seed 1 --scale 300 \
         --dtype float64 --device cuda:0 --warm_start true
     python PDHG/main.py --N 1000 --k 20 --K 500 --device cuda:0 --no-warm-start
-    python PDHG/main.py --data data/siouxfalls_mcnf.npz --device cuda:0
+    python PDHG/main.py --data data/siouxfalls_mcnf.npz --device cuda:0 --rel-res
 """
 
 import argparse
@@ -118,6 +118,22 @@ def parse_args():
         action="store_false",
         help="disable warm start",
     )
+    residual_group = parser.add_mutually_exclusive_group()
+    residual_group.add_argument(
+        "--abs-res",
+        dest="residual_mode",
+        action="store_const",
+        const="abs",
+        help="use absolute primal/dual residuals for convergence",
+    )
+    residual_group.add_argument(
+        "--rel-res",
+        dest="residual_mode",
+        action="store_const",
+        const="rel",
+        help="use scale-invariant relative primal/dual residuals for convergence",
+    )
+    parser.set_defaults(residual_mode="rel")
     return parser.parse_args()
 
 
@@ -156,11 +172,14 @@ def main():
 
     print(
         f"{dataset_desc}, scale={args.scale}, "
-        f"dtype={args.dtype}, device={args.device}, warm_start={args.warm_start}"
+        f"dtype={args.dtype}, device={args.device}, warm_start={args.warm_start}, "
+        f"residual_mode={args.residual_mode}"
     )
     x0, X0, Y0 = model.make_initials(warm_start=args.warm_start)
     model.pdhg_step_fn = torch.compile(model.pdhg_step_fn, dynamic=True)
-    x_pdhg, X_pdhg, Y = model.pdhg_solve(x0, X0, Y0)
+    x_pdhg, X_pdhg, Y = model.pdhg_solve(
+        x0, X0, Y0, residual_mode=args.residual_mode
+    )
 
     result = calculate_objective(
         x_pdhg, X_pdhg, model.W, model.d, model.p, num_edges, model.K

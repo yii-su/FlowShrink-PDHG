@@ -105,3 +105,105 @@ $$
 2. 整体求解时间/加速比
 
 > 后续进行内容补充
+
+
+## Real-world 数据与收敛判别
+
+本项目已加入 TNTP SiouxFalls 数据集转换脚本，用于构造 real-world MCNF test case。转换后的数据保持原始 OD demand 单位，默认使用相对残差作为 PDHG 收敛判别，避免不同数据尺度下绝对残差不可比的问题。
+
+### 绝对残差与相对残差
+
+PDHG 迭代中的约束算子记为
+
+$$
+K(x, X) = A x - S(X)
+$$
+
+其中 $x$ 是按边和商品展开的流量变量，$X$ 是每个商品的实际配送量，$A$ 是 node-arc incidence operator，$S(\cdot)$ 将商品配送量映射为节点-商品守恒项。
+
+**绝对残差**直接使用未归一化的 primal/dual violation：
+
+$$
+r_p^{abs} = \|A x - S(X)\|_2
+$$
+
+$$
+r_d^{abs} =
+\sqrt{
+\left\|\frac{x^{t+1}-x^t}{\tau} + A^\top (Y^{t+1}-Y^t)\right\|_2^2
++
+\left\|\frac{X^{t+1}-X^t}{\tau} - S^\top (Y^{t+1}-Y^t)\right\|_2^2
+}
+$$
+
+绝对残差的数学意义是原始可行性和对偶一阶最优性条件的实际违反量。它适合同一数据生成机制、同一 demand 尺度下的横向比较。但如果一个 case 的单商品需求为 $1\sim10$，另一个 case 的 OD demand 为几百到几千，同一个绝对阈值会代表完全不同的数值精度要求。
+
+**相对残差**对残差按问题自身尺度归一化：
+
+$$
+r_p^{rel}
+=
+\frac{\|A x - S(X)\|_2}
+{\max(1, \|A x\|_2, \|S(X)\|_2, \|S(d)\|_2)}
+$$
+
+$$
+r_d^{rel}
+=
+\frac{\|r_d\|_2}
+{\max(1, \|x/\tau\|_2, \|K^\top (Y^{t+1}-Y^t)\|_2, \|p\|_2)}
+$$
+
+这里 $d$ 是 OD demand 向量，$S(d)$ 表示把完整需求放入节点-商品守恒右端项后的尺度；$p$ 是流量变量对应的线性边成本向量。代码实现中，dual residual 的 primal block 包含流量变量和配送量变量，即 $x$ 可理解为 $[x, X]$，而 $p$ 按商品数扩展到所有流量变量。
+
+命令行提供两种收敛判别：
+
+```bash
+python PDHG/main.py --data data/siouxfalls_mcnf.npz --rel-res
+python PDHG/main.py --data data/siouxfalls_mcnf.npz --abs-res
+```
+
+默认使用 `--rel-res`。对于 real-world 数据，推荐保留原始 OD demand，并用相对残差报告收敛；`--abs-res` 主要用于复现实验或与早期合成图结果对照。
+
+### TNTP SiouxFalls 转换关系
+
+转换脚本位于 `scripts/convert_siouxfalls.py`，默认读取 `../TNTP/SiouxFalls`，输出 `data/siouxfalls_mcnf.npz`：
+
+```bash
+python scripts/convert_siouxfalls.py
+```
+
+当前 SiouxFalls 转换结果为：
+
+- 节点数：`N = 24`
+- 有向边数：`M = 76`
+- commodity 数：`K = 528`
+- 总 OD demand：`360600.0`
+
+字段对应关系如下：
+
+| TNTP / CSV 字段 | 计算数据字段 | 用途 |
+| --- | --- | --- |
+| `init_node` | `edge_src` | 有向边起点，节点编号从 TNTP 的 1-based 转为 0-based |
+| `term_node` | `edge_dst` | 有向边终点，节点编号从 TNTP 的 1-based 转为 0-based |
+| `free_flow_time` | `edge_cost`, `adjacency[u, v]` | 默认线性边成本；同时作为 warm start 最短路图权重 |
+| `length` | 可选 `edge_cost` | 通过 `--cost-field length` 可改用长度作为边成本 |
+| `capacity` | `edge_capacity` | 当前 MCNF 模型中的共享硬容量上界 |
+| `O` | `commodity_src` | OD 起点，1-based 转 0-based |
+| `D` | `commodity_dst` | OD 终点，1-based 转 0-based |
+| `Ton` | `commodity_demand` | commodity demand，默认不缩放 |
+
+转换后同时保存两类图表示：
+
+- `adjacency`：$N \times N$ 带权邻接矩阵。该矩阵用于 warm start 中的最短路/拥塞感知路径生成。
+- `edge_src / edge_dst` 与可选的 `A_inc`：定义 PDHG 迭代使用的 node-arc incidence operator。实际计算中不显式乘 dense `A_inc`，而是通过边起终点索引完成 `A_matvec` 和 `AT_matvec`。
+
+需要注意的是，SiouxFalls 原始 TNTP 数据来自 traffic assignment 场景，`capacity` 通常作为 BPR 拥堵函数参数。本项目转换后求解的是线性边成本、共享硬容量和二次未配送惩罚组成的 MCNF 问题，因此 objective 不应直接与 TNTP 文献中的交通分配 objective 对比。
+
+### 本次工作的经验
+
+1. 真实数据的难度不只由图规模决定。SiouxFalls 只有 24 个节点和 76 条边，但完整 OD 产生 528 个 commodity，变量规模为 $76 \times 528$，且 demand 数值远大于合成数据。
+
+2. 为了让 real-world case 站得住脚，应优先保留原始 demand，并使用尺度无关的相对残差；通过 `demand_scale` 改小 demand 虽然能加速收敛，但实际改变了问题实例。
+
+3. warm start 使用的邻接矩阵和 PDHG 使用的关联矩阵应显式区分。邻接矩阵负责最短路生成，关联矩阵或边起终点索引负责守恒约束计算；转换脚本必须保证两者的边权、边顺序和节点编号一致。
