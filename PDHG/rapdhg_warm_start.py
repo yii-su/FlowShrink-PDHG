@@ -11,20 +11,23 @@ import FlowShrink.shortest_paths_gpu as ws
 torch._dynamo.config.suppress_errors = True  # type: ignore # 避免一些无关警告
 
 class MCNFPDHGWARMSTART:
-    def __init__(self, dtype=torch.float64):
-        self.device = torch.device("cuda:0")
+    def __init__(self, dtype=torch.float64, device="cuda:0"):
+        self.device = torch.device(device)
         self.dtype = dtype
         self.weight_update_scaling=torch.tensor(0.4,device=self.device)
+        self.W_adj = None
         
-    def create_data(self, num_nodes, k, num_commodities, seed=1):
+    def _numpy_dtype(self):
+        if self.dtype == torch.float64:
+            return np.float64
+        return np.float32
+
+    def create_data(self, num_nodes, k, num_commodities, seed=1, scale=300.0):
         self.N = num_nodes
         self.K = num_commodities
         device = self.device
         dtype = self.dtype
-        if dtype == torch.float64:
-            npdtype = np.float64
-        else:
-            npdtype = np.float32
+        npdtype = self._numpy_dtype()
 
         # adjacency and incidence
         W_adj = utils.create_base_network(self.N, k, seed)
@@ -54,7 +57,7 @@ class MCNFPDHGWARMSTART:
         del p_np
 
         # W, d
-        W_scale = 300.0
+        W_scale = float(scale)
         # self.W已经乘了W_scale
         self.W = (
             torch.from_numpy(
@@ -86,6 +89,163 @@ class MCNFPDHGWARMSTART:
         self.f_mat = torch.stack(f_list, dim=1).to(self.device)
 
         return self.N, self.M
+
+    def create_data_from_arrays(
+        self,
+        adjacency,
+        edge_src,
+        edge_dst,
+        edge_cost,
+        edge_capacity,
+        commodity_src,
+        commodity_dst,
+        commodity_demand,
+        commodity_weight=None,
+        scale=300.0,
+        demand_scale=1.0,
+        max_commodities=None,
+    ):
+        """Load an MCNF instance from explicit graph/OD arrays.
+
+        `adjacency` is kept for warm-start graph semantics, while `edge_src` and
+        `edge_dst` define the incidence operator edge order used by PDHG.
+        All node indices must be zero-based.
+        """
+        npdtype = self._numpy_dtype()
+        dtype = self.dtype
+        device = self.device
+
+        adjacency = np.asarray(adjacency, dtype=npdtype)
+        edge_src = np.asarray(edge_src, dtype=np.int64)
+        edge_dst = np.asarray(edge_dst, dtype=np.int64)
+        edge_cost = np.asarray(edge_cost, dtype=npdtype)
+        edge_capacity = np.asarray(edge_capacity, dtype=npdtype)
+        commodity_src = np.asarray(commodity_src, dtype=np.int64)
+        commodity_dst = np.asarray(commodity_dst, dtype=np.int64)
+        commodity_demand = np.asarray(commodity_demand, dtype=npdtype)
+
+        if adjacency.ndim != 2 or adjacency.shape[0] != adjacency.shape[1]:
+            raise ValueError("adjacency must be a square matrix")
+        self.N = int(adjacency.shape[0])
+
+        M = edge_src.shape[0]
+        if not (edge_dst.shape[0] == edge_cost.shape[0] == edge_capacity.shape[0] == M):
+            raise ValueError("edge arrays must have the same length")
+        if M == 0:
+            raise ValueError("at least one edge is required")
+        if np.any(edge_src < 0) or np.any(edge_dst < 0):
+            raise ValueError("edge node indices must be non-negative")
+        if np.any(edge_src >= self.N) or np.any(edge_dst >= self.N):
+            raise ValueError("edge node indices are outside adjacency shape")
+        if np.any(edge_cost <= 0.0):
+            raise ValueError("edge costs must be positive")
+        if np.any(edge_capacity <= 0.0):
+            raise ValueError("edge capacities must be positive")
+
+        if max_commodities is not None:
+            if max_commodities <= 0:
+                raise ValueError("max_commodities must be positive")
+            commodity_src = commodity_src[:max_commodities]
+            commodity_dst = commodity_dst[:max_commodities]
+            commodity_demand = commodity_demand[:max_commodities]
+            if commodity_weight is not None:
+                commodity_weight = np.asarray(commodity_weight, dtype=npdtype)[
+                    :max_commodities
+                ]
+
+        K = commodity_src.shape[0]
+        if not (commodity_dst.shape[0] == commodity_demand.shape[0] == K):
+            raise ValueError("commodity arrays must have the same length")
+        if K == 0:
+            raise ValueError("at least one commodity is required")
+        if np.any(commodity_src < 0) or np.any(commodity_dst < 0):
+            raise ValueError("commodity node indices must be non-negative")
+        if np.any(commodity_src >= self.N) or np.any(commodity_dst >= self.N):
+            raise ValueError("commodity node indices are outside adjacency shape")
+        if np.any(commodity_src == commodity_dst):
+            raise ValueError("commodity source and destination must differ")
+
+        commodity_demand = commodity_demand * float(demand_scale)
+        if np.any(commodity_demand <= 0.0):
+            raise ValueError("commodity demands must be positive after scaling")
+
+        if commodity_weight is None:
+            commodity_weight = np.ones(K, dtype=npdtype)
+        else:
+            commodity_weight = np.asarray(commodity_weight, dtype=npdtype)
+            if commodity_weight.shape[0] != K:
+                raise ValueError("commodity_weight must match commodity count")
+        if np.any(commodity_weight <= 0.0):
+            raise ValueError("commodity weights must be positive")
+        commodity_weight = commodity_weight * float(scale)
+
+        self.K = int(K)
+        self.M = int(M)
+        self.W_adj = torch.tensor(adjacency, dtype=dtype, device=device)
+        self.edges_src = torch.from_numpy(edge_src).to(device=device, dtype=torch.long)
+        self.edges_dst = torch.from_numpy(edge_dst).to(device=device, dtype=torch.long)
+        self.c = torch.from_numpy(edge_capacity.astype(npdtype)).to(
+            device=device, dtype=dtype
+        )
+        self.p = torch.from_numpy(edge_cost.astype(npdtype)).to(
+            device=device, dtype=dtype
+        )
+        self.W = torch.from_numpy(commodity_weight.astype(npdtype)).to(
+            device=device, dtype=dtype
+        )
+        self.d = torch.from_numpy(commodity_demand.astype(npdtype)).to(
+            device=device, dtype=dtype
+        )
+        self.k_src = torch.from_numpy(commodity_src).to(device=device, dtype=torch.long)
+        self.k_dst = torch.from_numpy(commodity_dst).to(device=device, dtype=torch.long)
+
+        f_np = np.zeros((self.N, self.K), dtype=npdtype)
+        k_idx = np.arange(self.K)
+        f_np[commodity_src, k_idx] = -1.0
+        f_np[commodity_dst, k_idx] = 1.0
+        self.f_mat = torch.from_numpy(f_np).to(device=device, dtype=dtype)
+
+        return self.N, self.M
+
+    def create_data_from_npz(
+        self,
+        path,
+        scale=300.0,
+        demand_scale=1.0,
+        max_commodities=None,
+    ):
+        """Load a converted real-world MCNF dataset saved by scripts/convert_siouxfalls.py."""
+        required = {
+            "adjacency",
+            "edge_src",
+            "edge_dst",
+            "edge_cost",
+            "edge_capacity",
+            "commodity_src",
+            "commodity_dst",
+            "commodity_demand",
+        }
+        with np.load(path, allow_pickle=False) as data:
+            missing = sorted(required.difference(data.files))
+            if missing:
+                raise ValueError(f"missing arrays in {path}: {missing}")
+            commodity_weight = (
+                data["commodity_weight"] if "commodity_weight" in data.files else None
+            )
+            return self.create_data_from_arrays(
+                adjacency=data["adjacency"],
+                edge_src=data["edge_src"],
+                edge_dst=data["edge_dst"],
+                edge_cost=data["edge_cost"],
+                edge_capacity=data["edge_capacity"],
+                commodity_src=data["commodity_src"],
+                commodity_dst=data["commodity_dst"],
+                commodity_demand=data["commodity_demand"],
+                commodity_weight=commodity_weight,
+                scale=scale,
+                demand_scale=demand_scale,
+                max_commodities=max_commodities,
+            )
 
     def pdhg_step_fn(
         self, x_prev, X_prev, Y, x_bar, X_bar, sigma, tau, K, M, overrelax_rho
@@ -505,7 +665,9 @@ class MCNFPDHGWARMSTART:
             # --- B. 运行 APSP ---
             # 假设返回 (Distance, Predecessors, _)
             # P[src, dst] = predecessor of dst on path from src
-            D, P, _ = ws.parallel_bellman_ford_gpu(adj_matrix, dtype=dtype)
+            D, P, _ = ws.parallel_bellman_ford_gpu(
+                adj_matrix, device=device, dtype=dtype
+            )
             last_D = D
 
             # --- C. 路径追踪 (反向回溯: DST -> SRC) ---
@@ -588,7 +750,7 @@ class MCNFPDHGWARMSTART:
                 # update weights
                 current_edge_weights = base_cost * penalty_factor
                 # 确保数值稳定性 (max 是必要的，虽然理论上 penalty >= 1)
-                current_edge_weights.max(base_cost) 
+                current_edge_weights = torch.maximum(current_edge_weights, base_cost)
 
         # --- E. 结果组装 ---
         x_final = x_total.mul_(0.9) # In-place mul
@@ -598,8 +760,10 @@ class MCNFPDHGWARMSTART:
         # 确保 last_D 存在
         if last_D is None: 
             # Fallback for batches=0 case
-             D, _, _ = ws.parallel_bellman_ford_gpu(adj_matrix, dtype=dtype)
-             last_D = D
+            D, _, _ = ws.parallel_bellman_ford_gpu(
+                adj_matrix, device=device, dtype=dtype
+            )
+            last_D = D
              
         # Y[u, k] ~ dist(u, k_dst)
         # last_D: (N, N), k_dst: (K,)
