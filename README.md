@@ -200,6 +200,79 @@ python scripts/convert_siouxfalls.py
 
 需要注意的是，SiouxFalls 原始 TNTP 数据来自 traffic assignment 场景，`capacity` 通常作为 BPR 拥堵函数参数。本项目转换后求解的是线性边成本、共享硬容量和二次未配送惩罚组成的 MCNF 问题，因此 objective 不应直接与 TNTP 文献中的交通分配 objective 对比。
 
+### TNTP Anaheim 转换关系
+
+转换脚本位于 `scripts/convert_anaheim.py`，默认读取 `../TNTP/Anaheim`，输出 `data/anaheim_mcnf.npz`：
+
+```bash
+python scripts/convert_anaheim.py
+```
+
+当前 Anaheim 转换结果为：
+
+- 节点数：`N = 416`
+- 有向边数：`M = 914`
+- commodity 数：`K = 1406`
+- 总 OD demand：`104694.4`
+
+字段对应关系如下：
+
+| TNTP 字段 | 计算数据字段 | 用途 |
+| --- | --- | --- |
+| `init_node` | `edge_src` | 有向边起点，节点编号从 TNTP 的 1-based 转为 0-based |
+| `term_node` | `edge_dst` | 有向边终点，节点编号从 TNTP 的 1-based 转为 0-based |
+| `free_flow_time` | `edge_cost`, `adjacency[u, v]` | 默认线性边成本；同时作为 warm start 最短路图权重 |
+| `length` | 可选 `edge_cost` | 通过 `--cost-field length` 可改用长度作为边成本 |
+| `capacity` | `edge_capacity` | 当前 MCNF 模型中的共享硬容量上界 |
+| `b` | `edge_b` | 保留原始 BPR 参数，不直接进入当前线性 MCNF objective |
+| `power` | `edge_power` | 保留原始 BPR 参数，不直接进入当前线性 MCNF objective |
+| `speed` | `edge_speed` | 保留原始速度字段 |
+| `toll` | `edge_toll` | 保留原始收费字段 |
+| `link_type` | `edge_link_type` | 保留原始 link type |
+| `Origin` | `commodity_src` | OD 起点，1-based 转 0-based |
+| trip table 中的目的节点 | `commodity_dst` | OD 终点，1-based 转 0-based |
+| trip table 中的 OD flow | `commodity_demand` | commodity demand，默认不缩放 |
+
+Anaheim 没有 SiouxFalls 使用的 `CSV-data/*_od.csv`，因此脚本直接解析标准 TNTP `Anaheim_trips.tntp`。原始网络的 `<FIRST THRU NODE>` 为 `39`，该信息保存在 `metadata_json` 中；当前 MCNF schema 不额外添加“zone 不能作为中转点”的约束。
+
+### TNTP Chicago-Sketch 转换关系
+
+转换脚本位于 `scripts/convert_chicago_sketch.py`，默认读取 `../TNTP/Chicago-Sketch`，输出 `data/chicago_sketch_mcnf.npz`：
+
+```bash
+python scripts/convert_chicago_sketch.py
+```
+
+当前 Chicago-Sketch 转换结果为：
+
+- 节点数：`N = 933`
+- 有向边数：`M = 2950`
+- commodity 数：`K = 93135`
+- 非自环总 OD demand：`1137493.44`
+- 原始 trip table 声明总 OD flow：`1260907.4400005303`
+- 跳过的 self demand：`123414.0`
+
+字段对应关系如下：
+
+| TNTP 字段 | 计算数据字段 | 用途 |
+| --- | --- | --- |
+| `init_node` | `edge_src` | 有向边起点，节点编号从 TNTP 的 1-based 转为 0-based |
+| `term_node` | `edge_dst` | 有向边终点，节点编号从 TNTP 的 1-based 转为 0-based |
+| `free_flow_time`, `length`, `toll` | `edge_cost`, `adjacency[u, v]` | 默认线性边成本为 generalized cost：`free_flow_time + 0.04 * length + 0.02 * toll` |
+| `length` | 可选 `edge_cost` | 通过 `--cost-field length` 可改用长度作为边成本 |
+| `capacity` | `edge_capacity` | 当前 MCNF 模型中的共享硬容量上界 |
+| `free_flow_time` | `edge_free_flow_time` | 保留原始 free-flow time；该数据集中有 774 条边为 0 |
+| `b` | `edge_b` | 保留原始 BPR 参数，不直接进入当前线性 MCNF objective |
+| `power` | `edge_power` | 保留原始 BPR 参数，不直接进入当前线性 MCNF objective |
+| `speed` | `edge_speed` | 保留原始速度字段 |
+| `toll` | `edge_toll` | 保留原始收费字段 |
+| `link_type` | `edge_link_type` | 保留原始 link type |
+| `Origin` | `commodity_src` | OD 起点，1-based 转 0-based |
+| trip table 中的目的节点 | `commodity_dst` | OD 终点，1-based 转 0-based |
+| trip table 中的 OD flow | `commodity_demand` | commodity demand，默认不缩放；`src == dst` 的 self demand 不生成 commodity |
+
+Chicago-Sketch 的 README 给出 generalized cost weights：`toll_factor = 0.02 minutes/cent`，`distance_factor = 0.04 minutes/mile`。由于该网络包含 `free_flow_time = 0` 的 centroid connector，默认用 generalized cost 作为 `edge_cost`，避免 `adjacency` 中的 0 同时表示“无边”和“零成本边”。脚本会用包含 self demand 的解析总和校验 `<TOTAL OD FLOW>`，但只把非自环正需求写入 MCNF commodity。
+
 ### 本次工作的经验
 
 1. 真实数据的难度不只由图规模决定。SiouxFalls 只有 24 个节点和 76 条边，但完整 OD 产生 528 个 commodity，变量规模为 $76 \times 528$，且 demand 数值远大于合成数据。

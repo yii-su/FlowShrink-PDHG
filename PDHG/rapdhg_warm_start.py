@@ -380,7 +380,7 @@ class MCNFPDHGWARMSTART:
         tau=None,
         sigma=None,
         max_iter=200000,
-        tol=1e-4,
+        tol=1e-5,
         verbose=True,
         overrelax_rho=1.0,
         check_interval=300,
@@ -560,10 +560,13 @@ class MCNFPDHGWARMSTART:
 
     def weight_update(self, r_primal, r_dual, pweight, eta, tau, tol):
         #接近收敛时保持当前权重，避免震荡
-        if r_primal < 3.0 * tol and r_dual < 3.0 * tol:
-            return tau, eta * pweight, pweight
-        scaling = self.weight_update_scaling
         ratio = r_primal / (r_dual + 1e-12)
+        scaling = self.weight_update_scaling
+        if r_primal < 3.0 * tol and r_dual < 3.0 * tol and 0.8<ratio<1.25:
+            #return tau, eta * pweight, pweight
+            #scaling:0.4->0.1，不锁死，仅限制调整幅度
+            scaling=scaling*0.25
+        
         log_p = torch.log(pweight)
         cond1 = ratio > 1.25
         cond2 = ratio < 0.8
@@ -683,7 +686,7 @@ class MCNFPDHGWARMSTART:
 
         return x0, X0, Y0
 
-    def _generate_mwu_warm_start(self, batches=10):
+    def _generate_mwu_warm_start(self, batches=20):
         device = self.device
         dtype = self.dtype
         K, M, N = self.K, self.M, self.N
@@ -845,9 +848,11 @@ class MCNFPDHGWARMSTART:
             Y_matrix = torch.where(finite_mask, Y_matrix, max_val * 2.0)
         else:
             Y_matrix.zero_()
+            
+        alpha=torch.tensor(0.1, device=device)
         
-        #return x_final.reshape(-1), X_final, Y_matrix.reshape(-1)
+        return x_final.reshape(-1), X_final, Y_matrix.reshape(-1)*alpha
         # DUAL ONLY INIT TEST
         #return torch.zeros_like(x_final.reshape(-1),device=device), torch.zeros_like(X_final,device=device), Y_matrix.reshape(-1)
         #PRIMAL ONLY INIT TEST
-        return x_final.reshape(-1), X_final, torch.zeros_like(Y_matrix.reshape(-1),device=device)
+        # return x_final.reshape(-1), X_final, torch.zeros_like(Y_matrix.reshape(-1),device=device)
