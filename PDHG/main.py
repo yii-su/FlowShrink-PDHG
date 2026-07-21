@@ -6,6 +6,34 @@ Examples:
         --dtype float64 --device cuda:0 --warm_start true
     python PDHG/main.py --N 1000 --k 20 --K 500 --device cuda:0 --no-warm-start
     python PDHG/main.py --data data/siouxfalls_mcnf.npz --device cuda:0 --rel-res
+
+    # Automatic primal-dual warm start with diagnostics and alpha probing.
+    python PDHG/main.py \
+        --data data/chicago_sketch_mcnf.npz --scale 300 \
+        --dtype float64 --device cuda:0 --warm-start true --rel-res \
+        --warm-start-batches auto --warm-start-alpha auto \
+        --warm-start-alpha-probe-steps 1
+
+    # Reproduce a fixed dual scale and skip the alpha probe.
+    python PDHG/main.py \
+        --data data/chicago_sketch_mcnf.npz --scale 300 \
+        --dtype float64 --device cuda:0 --warm-start true --rel-res \
+        --warm-start-batches 20 --warm-start-alpha 0.1 \
+        --no-warm-start-alpha-probe
+
+    python PDHG/main.py \
+        --data data/chicago_sketch_mcnf.npz --scale 300 \
+        --dtype float64 --device cuda:0 --warm-start true --rel-res \
+        --warm-start-batches auto --warm-start-alpha auto \
+        --no-warm-start-alpha-probe
+
+Warm-start options:
+    --warm-start-batches auto|N         adaptive or fixed MWU routing batches
+    --warm-start-alpha auto|FLOAT       automatic or fixed dual scale
+    --warm-start-alpha-probe-steps N    PDHG probe steps per alpha candidate
+    --no-warm-start-alpha-probe         use the flow-weighted alpha directly
+    --warm-start-final-scale auto|FLOAT adaptive or fixed primal final scale
+    --no-warm-start-diagnostics         suppress warm-start diagnostics
 """
 
 import argparse
@@ -54,6 +82,51 @@ def parse_bool(value):
     raise argparse.ArgumentTypeError(
         "warm_start must be a boolean: true/false, yes/no, 1/0"
     )
+
+
+def parse_warm_start_alpha(value):
+    normalized = value.lower()
+    if normalized == "auto":
+        return "auto"
+    try:
+        alpha = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "warm start alpha must be 'auto' or a non-negative float"
+        ) from exc
+    if alpha < 0.0:
+        raise argparse.ArgumentTypeError("warm start alpha must be non-negative")
+    return alpha
+
+
+def parse_warm_start_batches(value):
+    normalized = value.lower()
+    if normalized == "auto":
+        return "auto"
+    try:
+        batches = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "warm start batches must be 'auto' or a positive integer"
+        ) from exc
+    if batches <= 0:
+        raise argparse.ArgumentTypeError("warm start batches must be positive")
+    return batches
+
+
+def parse_warm_start_final_scale(value):
+    normalized = value.lower()
+    if normalized == "auto":
+        return "auto"
+    try:
+        scale = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "warm start final scale must be 'auto' or a positive float"
+        ) from exc
+    if scale <= 0.0:
+        raise argparse.ArgumentTypeError("warm start final scale must be positive")
+    return scale
 
 
 def parse_args():
@@ -118,6 +191,44 @@ def parse_args():
         action="store_false",
         help="disable warm start",
     )
+    parser.add_argument(
+        "--warm-start-batches",
+        type=parse_warm_start_batches,
+        default="auto",
+        help="adaptive or fixed number of MWU routing batches used by warm start",
+    )
+    parser.add_argument(
+        "--warm-start-alpha",
+        type=parse_warm_start_alpha,
+        default="auto",
+        help="dual warm-start scale: 'auto' or a non-negative float",
+    )
+    parser.add_argument(
+        "--warm-start-alpha-probe-steps",
+        type=int,
+        default=1,
+        help="PDHG probe steps per candidate for automatic dual alpha selection",
+    )
+    parser.add_argument(
+        "--no-warm-start-alpha-probe",
+        dest="warm_start_alpha_probe_steps",
+        action="store_const",
+        const=0,
+        help="disable automatic alpha probe and use the flow-weighted alpha directly",
+    )
+    parser.add_argument(
+        "--warm-start-final-scale",
+        type=parse_warm_start_final_scale,
+        default="auto",
+        help="primal warm-start scale: 'auto' from final p99 load/cap or a positive float",
+    )
+    parser.add_argument(
+        "--no-warm-start-diagnostics",
+        dest="warm_start_diagnostics",
+        action="store_false",
+        help="suppress warm-start diagnostics",
+    )
+    parser.set_defaults(warm_start_diagnostics=True)
     residual_group = parser.add_mutually_exclusive_group()
     residual_group.add_argument(
         "--abs-res",
@@ -175,7 +286,23 @@ def main():
         f"dtype={args.dtype}, device={args.device}, warm_start={args.warm_start}, "
         f"residual_mode={args.residual_mode}"
     )
-    x0, X0, Y0 = model.make_initials(warm_start=args.warm_start)
+    if args.warm_start:
+        print(
+            "warm_start_config="
+            f"batches={args.warm_start_batches}, "
+            f"alpha={args.warm_start_alpha}, "
+            f"alpha_probe_steps={args.warm_start_alpha_probe_steps}, "
+            f"final_scale={args.warm_start_final_scale}, "
+            f"diagnostics={args.warm_start_diagnostics}"
+        )
+    x0, X0, Y0 = model.make_initials(
+        warm_start=args.warm_start,
+        warm_start_batches=args.warm_start_batches,
+        warm_start_alpha=args.warm_start_alpha,
+        warm_start_alpha_probe_steps=args.warm_start_alpha_probe_steps,
+        warm_start_final_scale=args.warm_start_final_scale,
+        warm_start_diagnostics=args.warm_start_diagnostics,
+    )
     model.pdhg_step_fn = torch.compile(model.pdhg_step_fn, dynamic=True)
     x_pdhg, X_pdhg, Y = model.pdhg_solve(
         x0, X0, Y0, residual_mode=args.residual_mode

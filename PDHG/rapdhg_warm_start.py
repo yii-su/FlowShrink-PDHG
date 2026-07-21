@@ -1,6 +1,7 @@
 import os
 import sys
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+import math
 import torch
 import torch._dynamo
 import numpy as np
@@ -648,7 +649,15 @@ class MCNFPDHGWARMSTART:
 
         return U_out.reshape(self.M * self.K)
 
-    def make_initials(self, warm_start=True):
+    def make_initials(
+        self,
+        warm_start=True,
+        warm_start_batches="auto",
+        warm_start_alpha="auto",
+        warm_start_alpha_probe_steps=1,
+        warm_start_final_scale="auto",
+        warm_start_diagnostics=True,
+    ):
         # 0. 基础全零初始化 (以防 W_adj 未准备好)
         if self.W_adj is None and warm_start:
             print("Warning: W_adj is None, falling back to cold start.")
@@ -657,7 +666,13 @@ class MCNFPDHGWARMSTART:
         # 1. 根据模式分发
         if warm_start:
             # return self._generate_warm_start()
-            return self._generate_mwu_warm_start()
+            return self._generate_mwu_warm_start(
+                batches=warm_start_batches,
+                alpha=warm_start_alpha,
+                alpha_probe_steps=warm_start_alpha_probe_steps,
+                final_scale=warm_start_final_scale,
+                diagnostics=warm_start_diagnostics,
+            )
         else:
             return self._generate_cold_start()
 
@@ -686,10 +701,471 @@ class MCNFPDHGWARMSTART:
 
         return x0, X0, Y0
 
-    def _generate_mwu_warm_start(self, batches=20):
+    def _load_ratio_stats(self, edge_loads, capacities):
+        ratio = edge_loads.to(dtype=self.dtype) / (capacities + 1e-12)
+        quantiles = torch.tensor(
+            [0.5, 0.9, 0.95, 0.99, 1.0], device=self.device, dtype=self.dtype
+        )
+        q50, q90, q95, q99, qmax = torch.quantile(ratio, quantiles)
+        return {
+            "q50": q50.item(),
+            "q90": q90.item(),
+            "q95": q95.item(),
+            "q99": q99.item(),
+            "max": qmax.item(),
+            "over_1": int((ratio > 1.0).sum().item()),
+            "over_2": int((ratio > 2.0).sum().item()),
+            "over_5": int((ratio > 5.0).sum().item()),
+        }
+
+    def _warm_start_primal_residual(self, x_flat, X):
+        with torch.no_grad():
+            A_x = self.A_matvec(x_flat)
+            S_X = self.S_matvec(X)
+            S_d = self.S_matvec(self.d)
+            r_primal = torch.norm(A_x - S_X)
+            one = torch.tensor(1.0, device=self.device, dtype=self.dtype)
+            denom = torch.maximum(
+                torch.maximum(torch.maximum(one, torch.norm(A_x)), torch.norm(S_X)),
+                torch.norm(S_d),
+            )
+            return r_primal.item(), (r_primal / denom).item()
+
+    def _estimate_flow_weighted_alpha(
+        self, x_matrix, y_matrix, chunk_edges=64, alpha_min=0.01, alpha_max=1.0
+    ):
+        """Estimate alpha from flow-weighted reduced-cost consistency.
+
+        For Y[u, k] = dist(u, dst_k), path edges should satisfy
+        p_e + alpha * (Y[dst_e, k] - Y[src_e, k]) ~= 0, equivalently
+        alpha * (Y[src_e, k] - Y[dst_e, k]) ~= p_e.
+        """
+        total_flow = torch.sum(x_matrix)
+        if total_flow <= 0:
+            return 0.0, 0.0, 0.0
+
+        numerator = torch.zeros((), device=self.device, dtype=self.dtype)
+        denominator = torch.zeros((), device=self.device, dtype=self.dtype)
+        valid_flow = torch.zeros((), device=self.device, dtype=self.dtype)
+        eps = torch.tensor(1e-12, device=self.device, dtype=self.dtype)
+
+        for start in range(0, self.M, chunk_edges):
+            end = min(start + chunk_edges, self.M)
+            flow = x_matrix[start:end]
+            src = self.edges_src[start:end]
+            dst = self.edges_dst[start:end]
+            delta = y_matrix[src] - y_matrix[dst]
+            valid = (flow > 0.0) & (delta > eps)
+            if not valid.any():
+                continue
+
+            valid_flow_chunk = torch.where(valid, flow, torch.zeros_like(flow))
+            numerator = numerator + torch.sum(
+                valid_flow_chunk * self.p[start:end].unsqueeze(1)
+            )
+            denominator = denominator + torch.sum(valid_flow_chunk * delta)
+            valid_flow = valid_flow + torch.sum(valid_flow_chunk)
+
+        if denominator <= 0:
+            return 0.0, 0.0, (valid_flow / total_flow).item()
+
+        alpha_raw = (numerator / denominator).item()
+        alpha_clipped = min(max(alpha_raw, alpha_min), alpha_max)
+        valid_share = (valid_flow / total_flow).item()
+        return alpha_clipped, alpha_raw, valid_share
+
+    def _alpha_candidates(self, alpha0, alpha_max=1.0):
+        values = [0.0]
+        if alpha0 > 0.0:
+            values.extend([alpha0 / 3.0, alpha0, min(alpha0 * 3.0, alpha_max)])
+        values.append(alpha_max)
+
+        result = []
+        seen = set()
+        for value in values:
+            clipped = min(max(float(value), 0.0), alpha_max)
+            key = round(clipped, 12)
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(clipped)
+        return result
+
+    def _probe_alpha_candidate(self, x0, X0, Y0, probe_steps, tol=1e-5):
+        self._setup_preconditioners()
+        eta = torch.tensor(0.95, device=self.device)
+        pweight = torch.tensor(1.0, device=self.device)
+        tau = eta / pweight
+        sigma = eta * pweight
+
+        x_prev = x0.clone()
+        X_prev = X0.clone()
+        Y = Y0.clone()
+        x_bar = x_prev.clone()
+        X_bar = X_prev.clone()
+
+        rp_rel_val = float("inf")
+        rd_rel_val = float("inf")
+        rp_val = float("inf")
+        rd_val = float("inf")
+
+        with torch.no_grad():
+            for _ in range(max(1, probe_steps)):
+                x_new, X_new, Y_new, x_bar, X_bar = self.pdhg_step_fn(
+                    x_prev,
+                    X_prev,
+                    Y,
+                    x_bar,
+                    X_bar,
+                    sigma,
+                    tau,
+                    self.K,
+                    self.M,
+                    1.0,
+                )
+
+                A_x = self.A_matvec(x_new)
+                S_X = self.S_matvec(X_new)
+                S_d = self.S_matvec(self.d)
+                r_primal = torch.norm(A_x - S_X)
+
+                dY = Y_new - Y
+                KTY_dx, KTY_dX = self.KT_matvec(dY)
+                dx = x_new - x_prev
+                dX = X_new - X_prev
+                r_dual_x_vec = (dx / tau) + KTY_dx
+                r_dual_X_vec = (dX / tau) + KTY_dX
+                r_dual = torch.sqrt(
+                    torch.sum(r_dual_x_vec**2) + torch.sum(r_dual_X_vec**2)
+                )
+
+                one = torch.tensor(1.0, device=self.device, dtype=self.dtype)
+                r_primal_den = torch.maximum(
+                    torch.maximum(torch.maximum(one, torch.norm(A_x)), torch.norm(S_X)),
+                    torch.norm(S_d),
+                )
+                r_primal_rel = r_primal / r_primal_den
+
+                KTY_norm = torch.sqrt(torch.sum(KTY_dx**2) + torch.sum(KTY_dX**2))
+                primal_tau_norm = torch.sqrt(
+                    torch.sum((x_new / tau) ** 2) + torch.sum((X_new / tau) ** 2)
+                )
+                p_norm = torch.norm(self.p) * torch.sqrt(
+                    torch.tensor(float(self.K), device=self.device, dtype=self.dtype)
+                )
+                r_dual_den = torch.maximum(
+                    torch.maximum(torch.maximum(one, primal_tau_norm), KTY_norm),
+                    p_norm,
+                )
+                r_dual_rel = r_dual / r_dual_den
+
+                tau, sigma, pweight = self.weight_update(
+                    r_primal_rel, r_dual_rel, pweight, eta, tau, tol
+                )
+
+                x_prev, X_prev, Y = x_new, X_new, Y_new
+                rp_val = r_primal.item()
+                rd_val = r_dual.item()
+                rp_rel_val = r_primal_rel.item()
+                rd_rel_val = r_dual_rel.item()
+
+        imbalance = abs(math.log((rp_rel_val + 1e-30) / (rd_rel_val + 1e-30)))
+        score = max(rp_rel_val, rd_rel_val) * (1.0 + 0.05 * imbalance)
+
+        del x_prev, X_prev, Y, x_bar, X_bar
+        if "x_new" in locals():
+            del x_new, X_new, Y_new
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
+
+        return {
+            "r_p": rp_val,
+            "r_d": rd_val,
+            "r_p_rel": rp_rel_val,
+            "r_d_rel": rd_rel_val,
+            "score": score,
+        }
+
+    def _select_warm_start_alpha(
+        self, x_flat, X0, y_matrix, alpha0, probe_steps, diagnostics
+    ):
+        candidates = self._alpha_candidates(alpha0)
+        if probe_steps <= 0:
+            return alpha0, []
+
+        probe_results = []
+        best_alpha = candidates[0]
+        best_score = float("inf")
+
+        for candidate in candidates:
+            Y0 = y_matrix.reshape(-1) * torch.tensor(
+                candidate, device=self.device, dtype=self.dtype
+            )
+            metrics = self._probe_alpha_candidate(x_flat, X0, Y0, probe_steps)
+            metrics["alpha"] = candidate
+            probe_results.append(metrics)
+            if metrics["score"] < best_score:
+                best_score = metrics["score"]
+                best_alpha = candidate
+            del Y0
+            if self.device.type == "cuda":
+                torch.cuda.empty_cache()
+
+        if diagnostics:
+            print("warm_start alpha_probe:")
+            for row in probe_results:
+                print(
+                    "  alpha={alpha:.6g} | score={score:.3e} | "
+                    "r_p_rel={r_p_rel:.3e} | r_d_rel={r_d_rel:.3e}".format(**row)
+                )
+            print(f"warm_start alpha_selected={best_alpha:.6g}")
+
+        return best_alpha, probe_results
+
+    def _parse_warm_start_batches(self, batches):
+        if batches is None:
+            return "auto", None
+        if isinstance(batches, str):
+            normalized = batches.strip().lower()
+            if normalized == "auto":
+                return "auto", None
+            try:
+                batches = int(normalized)
+            except ValueError as exc:
+                raise ValueError(
+                    "warm-start batches must be 'auto' or a positive integer"
+                ) from exc
+        if isinstance(batches, bool) or int(batches) != batches:
+            raise ValueError("warm-start batches must be 'auto' or a positive integer")
+        batches = int(batches)
+        if batches <= 0:
+            raise ValueError("warm-start batches must be positive")
+        return "manual", batches
+
+    def _select_warm_start_batches_from_diagnostics(
+        self,
+        diagnostic_loads,
+        target_first_batch_ratio=0.8,
+        min_batches=1,
+        max_batches=50,
+    ):
+        if target_first_batch_ratio <= 0.0:
+            raise ValueError("target_first_batch_ratio must be positive")
+        if min_batches <= 0 or max_batches < min_batches:
+            raise ValueError("invalid adaptive warm-start batch bounds")
+
+        stats = self._load_ratio_stats(diagnostic_loads, self.c)
+        estimated = int(math.ceil(stats["max"] / target_first_batch_ratio))
+        estimated = max(min_batches, estimated)
+        selected = min(estimated, max_batches)
+        return selected, {
+            "target_first_batch_ratio": float(target_first_batch_ratio),
+            "estimated": estimated,
+            "selected": selected,
+            "max_batches": int(max_batches),
+            "cap_hit": estimated > max_batches,
+            "stats": stats,
+        }
+
+    def _select_warm_start_final_scale(
+        self,
+        edge_loads,
+        final_scale="auto",
+        quantile=0.99,
+        min_scale=0.35,
+        max_scale=0.9,
+    ):
+        if isinstance(final_scale, str):
+            normalized = final_scale.strip().lower()
+            if normalized != "auto":
+                try:
+                    final_scale = float(normalized)
+                except ValueError as exc:
+                    raise ValueError(
+                        "warm-start final scale must be 'auto' or a positive float"
+                    ) from exc
+            else:
+                ratio = edge_loads.to(dtype=self.dtype) / (self.c + 1e-12)
+                q_value = torch.quantile(
+                    ratio,
+                    torch.tensor(quantile, device=self.device, dtype=self.dtype),
+                ).item()
+                raw_scale = 1.0 / max(q_value, 1.0)
+                selected = min(max(raw_scale, min_scale), max_scale)
+                return selected, {
+                    "mode": "auto",
+                    "quantile": float(quantile),
+                    "quantile_value": q_value,
+                    "raw": raw_scale,
+                    "selected": selected,
+                    "min_scale": float(min_scale),
+                    "max_scale": float(max_scale),
+                    "floor_hit": raw_scale < min_scale,
+                    "cap_hit": raw_scale > max_scale,
+                }
+
+        final_scale = float(final_scale)
+        if final_scale <= 0.0:
+            raise ValueError("warm-start final scale must be positive")
+        return final_scale, {
+            "mode": "manual",
+            "quantile": float(quantile),
+            "quantile_value": float("nan"),
+            "raw": final_scale,
+            "selected": final_scale,
+            "min_scale": float(min_scale),
+            "max_scale": float(max_scale),
+            "floor_hit": False,
+            "cap_hit": False,
+        }
+
+    def _route_shortest_path_batch(
+        self,
+        P,
+        edge_lookup,
+        batch_demands,
+        x_total=None,
+        edge_loads=None,
+    ):
+        curr_nodes = self.k_dst.clone()
+        active_mask = torch.ones(self.K, dtype=torch.bool, device=self.device)
+
+        if edge_loads is None:
+            edge_loads = torch.zeros(self.M, dtype=torch.float32, device=self.device)
+
+        for _ in range(self.N):
+            reached_src = curr_nodes == self.k_src
+            active_mask.masked_fill_(reached_src, False)
+
+            if not active_mask.any():
+                break
+
+            prev_nodes = P[self.k_src, curr_nodes]
+            edge_ids = edge_lookup[prev_nodes, curr_nodes]
+            valid_step = active_mask & (edge_ids >= 0) & (prev_nodes >= 0)
+
+            if not valid_step.any():
+                break
+
+            valid_k_indices = torch.nonzero(valid_step, as_tuple=True)[0]
+            valid_e_indices = edge_ids[valid_step]
+            flow_values = batch_demands[valid_step]
+
+            if x_total is not None:
+                x_total.index_put_(
+                    (valid_e_indices, valid_k_indices), flow_values, accumulate=True
+                )
+            edge_loads.index_put_(
+                (valid_e_indices,), flow_values.float(), accumulate=True
+            )
+            curr_nodes[valid_step] = prev_nodes[valid_step]
+
+        return edge_loads
+
+    def _print_warm_start_diagnostics(
+        self,
+        batches,
+        batch_mode,
+        batch_selection_info,
+        aon_loads,
+        first_batch_loads,
+        final_loads,
+        x_final,
+        X_final,
+        alpha_mode,
+        alpha_raw,
+        alpha_flow,
+        alpha_selected,
+        alpha_valid_share,
+        probe_steps,
+        final_scale_info,
+    ):
+        print("warm_start diagnostics:")
+        print(f"  batches={batches} (mode={batch_mode})")
+        if batch_selection_info is not None:
+            batch_stats = batch_selection_info["stats"]
+            print(
+                "  auto_batch: "
+                f"target_first_max={batch_selection_info['target_first_batch_ratio']:.3g}, "
+                f"estimated={batch_selection_info['estimated']}, "
+                f"selected={batch_selection_info['selected']}, "
+                f"max_cap={batch_selection_info['max_batches']}, "
+                f"cap_hit={batch_selection_info['cap_hit']}"
+            )
+            print(
+                "  aon_load/cap: "
+                f"p50={batch_stats['q50']:.3g}, p90={batch_stats['q90']:.3g}, "
+                f"p99={batch_stats['q99']:.3g}, max={batch_stats['max']:.3g}, "
+                f"over1={batch_stats['over_1']}/{self.M}, over2={batch_stats['over_2']}"
+            )
+        elif aon_loads is not None:
+            aon_stats = self._load_ratio_stats(aon_loads, self.c)
+            print(
+                "  aon_load/cap: "
+                f"p50={aon_stats['q50']:.3g}, p90={aon_stats['q90']:.3g}, "
+                f"p99={aon_stats['q99']:.3g}, max={aon_stats['max']:.3g}, "
+                f"over1={aon_stats['over_1']}/{self.M}, over2={aon_stats['over_2']}"
+            )
+        if first_batch_loads is not None:
+            first_stats = self._load_ratio_stats(first_batch_loads, self.c)
+            print(
+                "  first_batch_load/cap: "
+                f"p50={first_stats['q50']:.3g}, p90={first_stats['q90']:.3g}, "
+                f"p99={first_stats['q99']:.3g}, max={first_stats['max']:.3g}, "
+                f"over1={first_stats['over_1']}/{self.M}, over2={first_stats['over_2']}"
+            )
+
+        raw_stats = self._load_ratio_stats(final_loads, self.c)
+        final_scale = final_scale_info["selected"]
+        scaled_stats = self._load_ratio_stats(final_loads * final_scale, self.c)
+        print(
+            "  final_load/cap before_scale: "
+            f"p50={raw_stats['q50']:.3g}, p90={raw_stats['q90']:.3g}, "
+            f"p99={raw_stats['q99']:.3g}, max={raw_stats['max']:.3g}, "
+            f"over1={raw_stats['over_1']}/{self.M}, over2={raw_stats['over_2']}"
+        )
+        print(
+            "  final_load/cap after_scale: "
+            f"p50={scaled_stats['q50']:.3g}, p90={scaled_stats['q90']:.3g}, "
+            f"p99={scaled_stats['q99']:.3g}, max={scaled_stats['max']:.3g}, "
+            f"over1={scaled_stats['over_1']}/{self.M}, over2={scaled_stats['over_2']}"
+        )
+        print(
+            "  final_scale: "
+            f"mode={final_scale_info['mode']}, selected={final_scale:.6g}, "
+            f"raw={final_scale_info['raw']:.6g}, "
+            f"q{int(final_scale_info['quantile'] * 100)}="
+            f"{final_scale_info['quantile_value']:.6g}, "
+            f"min={final_scale_info['min_scale']:.3g}, "
+            f"max={final_scale_info['max_scale']:.3g}, "
+            f"floor_hit={final_scale_info['floor_hit']}, "
+            f"cap_hit={final_scale_info['cap_hit']}"
+        )
+
+        r_p, r_p_rel = self._warm_start_primal_residual(x_final.reshape(-1), X_final)
+        print(f"  initial_primal_residual: r_p={r_p:.3e}, r_p_rel={r_p_rel:.3e}")
+        print(
+            "  alpha: "
+            f"mode={alpha_mode}, flow_raw={alpha_raw:.6g}, "
+            f"flow_clipped={alpha_flow:.6g}, selected={alpha_selected:.6g}, "
+            f"valid_flow_share={alpha_valid_share:.3g}, probe_steps={probe_steps}"
+        )
+
+    def _generate_mwu_warm_start(
+        self,
+        batches="auto",
+        alpha="auto",
+        alpha_probe_steps=1,
+        final_scale="auto",
+        diagnostics=True,
+    ):
+        if alpha_probe_steps < 0:
+            raise ValueError("warm-start alpha probe steps must be non-negative")
+
         device = self.device
         dtype = self.dtype
         K, M, N = self.K, self.M, self.N
+        batch_mode, resolved_batches = self._parse_warm_start_batches(batches)
         
         k_src, k_dst = self.k_src, self.k_dst
         demands, capacities = self.d, self.c
@@ -702,9 +1178,6 @@ class MCNFPDHGWARMSTART:
         # 用 float32 累加防止溢出精度问题，最后再转回 dtype
         current_edge_loads = torch.zeros(M, dtype=torch.float32, device=device) 
         current_edge_weights = base_cost.clone()
-        
-        # 预计算每轮流量
-        chunk_demands = demands / batches
 
         # Edge lookup: (N, N) -> edge_index
         edge_lookup = torch.full((N, N), -1, dtype=torch.long, device=device)
@@ -719,86 +1192,55 @@ class MCNFPDHGWARMSTART:
             del self.W_adj
             self.W_adj = None
 
-        # 循环不变量：源节点列表不需要在循环里 clone
-        # 但我们需要追踪的 curr_nodes 会变，所以只在循环开始初始化
-        
-        # 预先生成 mask 容器
-        active_mask_buffer = torch.ones(K, dtype=torch.bool, device=device)
+        first_D = None
+        first_P = None
+        aon_edge_loads = None
+        batch_selection_info = None
+
+        if batch_mode == "auto":
+            adj_matrix.fill_(float('inf'))
+            adj_matrix.diagonal().fill_(0.0)
+            adj_matrix[self.edges_src, self.edges_dst] = base_cost
+            first_D, first_P, _ = ws.parallel_bellman_ford_gpu(
+                adj_matrix, device=device, dtype=dtype
+            )
+            aon_edge_loads = self._route_shortest_path_batch(
+                first_P, edge_lookup, demands
+            )
+            resolved_batches, batch_selection_info = (
+                self._select_warm_start_batches_from_diagnostics(aon_edge_loads)
+            )
+
+        batches = resolved_batches
+        chunk_demands = demands / batches
+
+        first_batch_edge_loads = None
 
         for b in range(batches):
             # --- A. 重建邻接矩阵 ---
             # 直接赋值，比 fill + fill_diagonal 略快，利用广播
-            adj_matrix.fill_(float('inf'))
-            adj_matrix.diagonal().fill_(0.0) 
-            adj_matrix[self.edges_src, self.edges_dst] = current_edge_weights
+            if b == 0 and first_P is not None:
+                D, P = first_D, first_P
+            else:
+                adj_matrix.fill_(float('inf'))
+                adj_matrix.diagonal().fill_(0.0)
+                adj_matrix[self.edges_src, self.edges_dst] = current_edge_weights
 
-            # --- B. 运行 APSP ---
-            # 假设返回 (Distance, Predecessors, _)
-            # P[src, dst] = predecessor of dst on path from src
-            D, P, _ = ws.parallel_bellman_ford_gpu(
-                adj_matrix, device=device, dtype=dtype
-            )
+                # --- B. 运行 APSP ---
+                # 假设返回 (Distance, Predecessors, _)
+                # P[src, dst] = predecessor of dst on path from src
+                D, P, _ = ws.parallel_bellman_ford_gpu(
+                    adj_matrix, device=device, dtype=dtype
+                )
             last_D = D
 
             # --- C. 路径追踪 (反向回溯: DST -> SRC) ---
-            # 重置追踪状态
-            curr_nodes = k_dst.clone() 
-            active_mask_buffer.fill_(True)
-            active_mask = active_mask_buffer # 引用
+            self._route_shortest_path_batch(
+                P, edge_lookup, chunk_demands, x_total, current_edge_loads
+            )
 
-            # 提取当前批次的需求量 (避免循环内索引)
-            # chunks = chunk_demands # 也是 Tensor (K,)
-
-            for _ in range(N):
-                # 1. 检查是否抵达源点 (原地操作减少内存开销)
-                # arrived = (curr_nodes == k_src)
-                # active_mask &= (~arrived)
-                # 优化写法：仅对 active 的进行检查
-                
-                # 这里的逻辑是：如果是 active 且 node == src，则设为 inactive
-                # 使用 where 或者 直接索引更新
-                reached_src = (curr_nodes == k_src)
-                active_mask.masked_fill_(reached_src, False)
-
-                if not active_mask.any():
-                    break
-                
-                # 2. 查找前驱节点 P[k_src, curr_nodes]
-                # 只需计算 active 部分，减少索引开销
-                # 但为了利用 P 的连续内存，全量索引可能比 mask 后索引更快（取决于 K 大小）
-                # 这里保持全量索引，但在 edge_ids 处过滤
-                prev_nodes = P[k_src, curr_nodes]
-
-                # 3. 查找边 ID
-                edge_ids = edge_lookup[prev_nodes, curr_nodes]
-                
-                # 4. 确定有效步
-                # valid_step = active_mask & (edge_ids != -1) & (prev_nodes != -1)
-                # 这里 P 为 -1 意味着不可达 (假设ws库行为)
-                # 组合判断逻辑，减少中间变量
-                valid_step = active_mask & (edge_ids >= 0) & (prev_nodes >= 0)
-
-                if not valid_step.any():
-                    break
-                
-                # 5. [核心优化] 直接累加到 x_total 和 current_edge_loads
-                # 避免创建 temp_x_batch
-                
-                # 获取 indices
-                valid_k_indices = torch.nonzero(valid_step, as_tuple=True)[0]
-                valid_e_indices = edge_ids[valid_step]
-                flow_values = chunk_demands[valid_step]
-
-                # 更新总流矩阵 (使用 index_put_ accumulate=True)
-                # x_total[valid_e_indices, valid_k_indices] += flow_values
-                x_total.index_put_((valid_e_indices, valid_k_indices), flow_values, accumulate=True)
-
-                # [优化点] 同步更新边负载缓存，避免 step F 的 sum(dim=1)
-                # current_edge_loads[valid_e_indices] += flow_values
-                current_edge_loads.index_put_((valid_e_indices,), flow_values.float(), accumulate=True)
-
-                # 6. 移动节点
-                curr_nodes[valid_step] = prev_nodes[valid_step]
+            if b == 0:
+                first_batch_edge_loads = current_edge_loads.clone()
 
             # --- D. 拥塞感知更新 (MWU) ---
             if b < batches - 1:
@@ -823,8 +1265,12 @@ class MCNFPDHGWARMSTART:
                 current_edge_weights = torch.maximum(current_edge_weights, base_cost)
 
         # --- E. 结果组装 ---
-        x_final = x_total.mul_(0.9) # In-place mul
-        X_final = demands * 0.9
+        final_edge_loads = current_edge_loads.clone()
+        final_scale_selected, final_scale_info = self._select_warm_start_final_scale(
+            final_edge_loads, final_scale=final_scale
+        )
+        x_final = x_total.mul_(final_scale_selected) # In-place mul
+        X_final = demands * final_scale_selected
 
         # --- F. Dual 初始化 ---
         # 确保 last_D 存在
@@ -848,10 +1294,48 @@ class MCNFPDHGWARMSTART:
             Y_matrix = torch.where(finite_mask, Y_matrix, max_val * 2.0)
         else:
             Y_matrix.zero_()
-            
-        alpha=torch.tensor(0.1, device=device)
-        
-        return x_final.reshape(-1), X_final, Y_matrix.reshape(-1)*alpha
+
+        if alpha == "auto":
+            alpha_flow, alpha_raw, alpha_valid_share = self._estimate_flow_weighted_alpha(
+                x_final, Y_matrix
+            )
+            alpha_selected, _ = self._select_warm_start_alpha(
+                x_final.reshape(-1),
+                X_final,
+                Y_matrix,
+                alpha_flow,
+                alpha_probe_steps,
+                diagnostics,
+            )
+            alpha_mode = "auto"
+        else:
+            alpha_selected = float(alpha)
+            alpha_flow = alpha_selected
+            alpha_raw = alpha_selected
+            alpha_valid_share = 1.0
+            alpha_mode = "manual"
+
+        if diagnostics:
+            self._print_warm_start_diagnostics(
+                batches,
+                batch_mode,
+                batch_selection_info,
+                aon_edge_loads,
+                first_batch_edge_loads,
+                final_edge_loads,
+                x_final,
+                X_final,
+                alpha_mode,
+                alpha_raw,
+                alpha_flow,
+                alpha_selected,
+                alpha_valid_share,
+                alpha_probe_steps,
+                final_scale_info,
+            )
+
+        alpha_tensor = torch.tensor(alpha_selected, device=device, dtype=dtype)
+        return x_final.reshape(-1), X_final, Y_matrix.reshape(-1) * alpha_tensor
         # DUAL ONLY INIT TEST
         #return torch.zeros_like(x_final.reshape(-1),device=device), torch.zeros_like(X_final,device=device), Y_matrix.reshape(-1)
         #PRIMAL ONLY INIT TEST
