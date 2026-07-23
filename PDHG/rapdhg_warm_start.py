@@ -385,10 +385,18 @@ class MCNFPDHGWARMSTART:
         verbose=True,
         overrelax_rho=1.0,
         check_interval=300,
+        near_tol_check_interval=50,
+        near_tol_check_factor=5.0,
         residual_mode="rel",
     ):
         if residual_mode not in {"abs", "rel"}:
             raise ValueError("residual_mode must be 'abs' or 'rel'")
+        if check_interval <= 0:
+            raise ValueError("check_interval must be positive")
+        if near_tol_check_interval <= 0:
+            raise ValueError("near_tol_check_interval must be positive")
+        if near_tol_check_factor < 1.0:
+            raise ValueError("near_tol_check_factor must be at least 1.0")
 
         device = self.device
         x = x0.to(device)
@@ -420,6 +428,11 @@ class MCNFPDHGWARMSTART:
         last_rd_val = float("nan")
         last_rp_rel_val = float("nan")
         last_rd_rel_val = float("nan")
+        active_check_interval = int(check_interval)
+        near_tol_interval = min(int(check_interval), int(near_tol_check_interval))
+        near_tol_threshold = float(near_tol_check_factor) * float(tol)
+        near_tol_checks_active = False
+        next_check_iter = 0
         if device.type == "cuda":
             torch.cuda.synchronize()
         t0 = time.time()
@@ -439,7 +452,7 @@ class MCNFPDHGWARMSTART:
                 overrelax_rho
             )
 
-            if it % check_interval == 0:
+            if it >= next_check_iter:
                 # residuals
                 with torch.no_grad():
                     # 1. 残差计算
@@ -517,6 +530,14 @@ class MCNFPDHGWARMSTART:
                     tau, sigma, pweight = self.weight_update(
                         r_primal_check, r_dual_check, pweight, eta, tau, tol
                     )
+
+                    if (
+                        not near_tol_checks_active
+                        and current_residual < near_tol_threshold
+                        and near_tol_interval < active_check_interval
+                    ):
+                        near_tol_checks_active = True
+                        active_check_interval = near_tol_interval
                     
 
                 if verbose:
@@ -542,6 +563,8 @@ class MCNFPDHGWARMSTART:
                         )
                     converged = True
                     break
+
+                next_check_iter = it + active_check_interval
 
             # 变量更新
             x_prev, X_prev = x_new, X_new

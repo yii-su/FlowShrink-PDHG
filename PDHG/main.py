@@ -34,6 +34,11 @@ Warm-start options:
     --no-warm-start-alpha-probe         use the flow-weighted alpha directly
     --warm-start-final-scale auto|FLOAT adaptive or fixed primal final scale
     --no-warm-start-diagnostics         suppress warm-start diagnostics
+
+PDHG options:
+    --check-interval N                  residual check interval away from tolerance
+    --near-tol-check-interval N         residual check interval after near-tol
+    --near-tol-check-factor FLOAT       near-tol threshold multiplier
 """
 
 import argparse
@@ -127,6 +132,30 @@ def parse_warm_start_final_scale(value):
     if scale <= 0.0:
         raise argparse.ArgumentTypeError("warm start final scale must be positive")
     return scale
+
+
+def parse_positive_int(value):
+    try:
+        result = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("value must be a positive integer") from exc
+    if result <= 0:
+        raise argparse.ArgumentTypeError("value must be a positive integer")
+    return result
+
+
+def parse_near_tol_check_factor(value):
+    try:
+        result = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "near-tol check factor must be a float >= 1.0"
+        ) from exc
+    if result < 1.0:
+        raise argparse.ArgumentTypeError(
+            "near-tol check factor must be a float >= 1.0"
+        )
+    return result
 
 
 def parse_args():
@@ -245,6 +274,24 @@ def parse_args():
         help="use scale-invariant relative primal/dual residuals for convergence",
     )
     parser.set_defaults(residual_mode="rel")
+    parser.add_argument(
+        "--check-interval",
+        type=parse_positive_int,
+        default=300,
+        help="PDHG residual check interval before residuals are near tolerance",
+    )
+    parser.add_argument(
+        "--near-tol-check-interval",
+        type=parse_positive_int,
+        default=50,
+        help="PDHG residual check interval after residuals enter near-tol range",
+    )
+    parser.add_argument(
+        "--near-tol-check-factor",
+        type=parse_near_tol_check_factor,
+        default=5.0,
+        help="activate near-tol checks when max selected residual is below this multiple of tol",
+    )
     return parser.parse_args()
 
 
@@ -286,6 +333,12 @@ def main():
         f"dtype={args.dtype}, device={args.device}, warm_start={args.warm_start}, "
         f"residual_mode={args.residual_mode}"
     )
+    print(
+        "pdhg_config="
+        f"check_interval={args.check_interval}, "
+        f"near_tol_check_interval={args.near_tol_check_interval}, "
+        f"near_tol_check_factor={args.near_tol_check_factor}"
+    )
     if args.warm_start:
         print(
             "warm_start_config="
@@ -305,7 +358,13 @@ def main():
     )
     model.pdhg_step_fn = torch.compile(model.pdhg_step_fn, dynamic=True)
     x_pdhg, X_pdhg, Y = model.pdhg_solve(
-        x0, X0, Y0, residual_mode=args.residual_mode
+        x0,
+        X0,
+        Y0,
+        check_interval=args.check_interval,
+        near_tol_check_interval=args.near_tol_check_interval,
+        near_tol_check_factor=args.near_tol_check_factor,
+        residual_mode=args.residual_mode,
     )
 
     result = calculate_objective(
