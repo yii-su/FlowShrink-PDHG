@@ -3,7 +3,7 @@
 Examples:
     python PDHG/main.py
     python PDHG/main.py --N 1000 --k 20 --K 500 --seed 1 --scale 300 \
-        --dtype float64 --device cuda:0 --warm_start true
+        --dtype float64 --device cuda:0 --warm_start true --warm-start-batches auto --warm-start-alpha auto --no-warm-start-alpha-probe
     python PDHG/main.py --N 1000 --k 20 --K 500 --device cuda:0 --no-warm-start
     python PDHG/main.py --data data/siouxfalls_mcnf.npz --device cuda:0 --rel-res
 
@@ -220,7 +220,7 @@ def parse_args():
         "--warm-start-final-scale",
         type=parse_warm_start_final_scale,
         default="auto",
-        help="primal warm-start scale: 'auto' from final p99 load/cap or a positive float",
+        help="primal warm-start scale: 'auto' from final max load/cap or a positive float",
     )
     parser.add_argument(
         "--no-warm-start-diagnostics",

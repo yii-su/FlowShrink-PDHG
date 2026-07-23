@@ -945,7 +945,7 @@ class MCNFPDHGWARMSTART:
     def _select_warm_start_batches_from_diagnostics(
         self,
         diagnostic_loads,
-        target_first_batch_ratio=0.8,
+        target_first_batch_ratio=1.2,
         min_batches=1,
         max_batches=50,
     ):
@@ -971,10 +971,11 @@ class MCNFPDHGWARMSTART:
         self,
         edge_loads,
         final_scale="auto",
-        quantile=0.99,
-        min_scale=0.35,
+        target_max_ratio=1.0,
         max_scale=0.9,
     ):
+        if target_max_ratio <= 0.0:
+            raise ValueError("target_max_ratio must be positive")
         if isinstance(final_scale, str):
             normalized = final_scale.strip().lower()
             if normalized != "auto":
@@ -986,21 +987,17 @@ class MCNFPDHGWARMSTART:
                     ) from exc
             else:
                 ratio = edge_loads.to(dtype=self.dtype) / (self.c + 1e-12)
-                q_value = torch.quantile(
-                    ratio,
-                    torch.tensor(quantile, device=self.device, dtype=self.dtype),
-                ).item()
-                raw_scale = 1.0 / max(q_value, 1.0)
-                selected = min(max(raw_scale, min_scale), max_scale)
+                max_ratio = torch.max(ratio).item()
+                raw_scale = target_max_ratio / max(max_ratio, target_max_ratio)
+                selected = min(raw_scale, max_scale)
                 return selected, {
                     "mode": "auto",
-                    "quantile": float(quantile),
-                    "quantile_value": q_value,
+                    "basis": "max",
+                    "basis_value": max_ratio,
                     "raw": raw_scale,
                     "selected": selected,
-                    "min_scale": float(min_scale),
+                    "target_max_ratio": float(target_max_ratio),
                     "max_scale": float(max_scale),
-                    "floor_hit": raw_scale < min_scale,
                     "cap_hit": raw_scale > max_scale,
                 }
 
@@ -1009,15 +1006,47 @@ class MCNFPDHGWARMSTART:
             raise ValueError("warm-start final scale must be positive")
         return final_scale, {
             "mode": "manual",
-            "quantile": float(quantile),
-            "quantile_value": float("nan"),
+            "basis": "manual",
+            "basis_value": float("nan"),
             "raw": final_scale,
             "selected": final_scale,
-            "min_scale": float(min_scale),
+            "target_max_ratio": float(target_max_ratio),
             "max_scale": float(max_scale),
-            "floor_hit": False,
             "cap_hit": False,
         }
+
+    def _update_capped_shifted_barrier_weights(
+        self,
+        edge_loads,
+        capacities,
+        base_cost,
+        out_weights,
+        penalty_buffer,
+        denominator_buffer,
+        rho=0.88,
+        lam=1.0,
+        eps=0.05,
+        penalty_cap=20.0,
+    ):
+        """Update edge weights with a capacity-avoidance barrier.
+
+        penalty = 1 + lam * relu((r - rho) / max(1 - r, eps))^2,
+        capped by penalty_cap, where r = load / capacity.
+        """
+        penalty_buffer.copy_(edge_loads)
+        penalty_buffer.div_(capacities)
+
+        denominator_buffer.copy_(penalty_buffer)
+        denominator_buffer.neg_().add_(1.0)
+        denominator_buffer.clamp_(min=eps)
+
+        penalty_buffer.sub_(rho).clamp_(min=0.0)
+        penalty_buffer.div_(denominator_buffer)
+        penalty_buffer.mul_(penalty_buffer)
+        penalty_buffer.mul_(lam).add_(1.0)
+        penalty_buffer.clamp_(max=penalty_cap)
+
+        torch.mul(base_cost, penalty_buffer, out=out_weights)
 
     def _route_shortest_path_batch(
         self,
@@ -1031,7 +1060,7 @@ class MCNFPDHGWARMSTART:
         active_mask = torch.ones(self.K, dtype=torch.bool, device=self.device)
 
         if edge_loads is None:
-            edge_loads = torch.zeros(self.M, dtype=torch.float32, device=self.device)
+            edge_loads = torch.zeros(self.M, dtype=self.dtype, device=self.device)
 
         for _ in range(self.N):
             reached_src = curr_nodes == self.k_src
@@ -1055,8 +1084,12 @@ class MCNFPDHGWARMSTART:
                 x_total.index_put_(
                     (valid_e_indices, valid_k_indices), flow_values, accumulate=True
                 )
+            if flow_values.dtype == edge_loads.dtype:
+                edge_load_values = flow_values
+            else:
+                edge_load_values = flow_values.to(dtype=edge_loads.dtype)
             edge_loads.index_put_(
-                (valid_e_indices,), flow_values.float(), accumulate=True
+                (valid_e_indices,), edge_load_values, accumulate=True
             )
             curr_nodes[valid_step] = prev_nodes[valid_step]
 
@@ -1134,11 +1167,10 @@ class MCNFPDHGWARMSTART:
             "  final_scale: "
             f"mode={final_scale_info['mode']}, selected={final_scale:.6g}, "
             f"raw={final_scale_info['raw']:.6g}, "
-            f"q{int(final_scale_info['quantile'] * 100)}="
-            f"{final_scale_info['quantile_value']:.6g}, "
-            f"min={final_scale_info['min_scale']:.3g}, "
+            f"basis={final_scale_info['basis']}, "
+            f"basis_value={final_scale_info['basis_value']:.6g}, "
+            f"target_max={final_scale_info['target_max_ratio']:.3g}, "
             f"max={final_scale_info['max_scale']:.3g}, "
-            f"floor_hit={final_scale_info['floor_hit']}, "
             f"cap_hit={final_scale_info['cap_hit']}"
         )
 
@@ -1175,9 +1207,11 @@ class MCNFPDHGWARMSTART:
         x_total = torch.zeros((M, K), dtype=dtype, device=device)
         
         # [优化2] 缓存边的负载 (M,)，避免每轮对 (M, K) 做 sum(dim=1)
-        # 用 float32 累加防止溢出精度问题，最后再转回 dtype
-        current_edge_loads = torch.zeros(M, dtype=torch.float32, device=device) 
+        # 和 cost/capacity 保持同 dtype，避免每轮 barrier 更新时重复 cast。
+        current_edge_loads = torch.zeros(M, dtype=dtype, device=device)
         current_edge_weights = base_cost.clone()
+        penalty_buffer = torch.empty_like(base_cost)
+        penalty_denominator = torch.empty_like(base_cost)
 
         # Edge lookup: (N, N) -> edge_index
         edge_lookup = torch.full((N, N), -1, dtype=torch.long, device=device)
@@ -1194,6 +1228,7 @@ class MCNFPDHGWARMSTART:
 
         first_D = None
         first_P = None
+        base_D = None
         aon_edge_loads = None
         batch_selection_info = None
 
@@ -1204,6 +1239,7 @@ class MCNFPDHGWARMSTART:
             first_D, first_P, _ = ws.parallel_bellman_ford_gpu(
                 adj_matrix, device=device, dtype=dtype
             )
+            base_D = first_D
             aon_edge_loads = self._route_shortest_path_batch(
                 first_P, edge_lookup, demands
             )
@@ -1232,6 +1268,8 @@ class MCNFPDHGWARMSTART:
                 D, P, _ = ws.parallel_bellman_ford_gpu(
                     adj_matrix, device=device, dtype=dtype
                 )
+                if b == 0:
+                    base_D = D
             last_D = D
 
             # --- C. 路径追踪 (反向回溯: DST -> SRC) ---
@@ -1244,25 +1282,14 @@ class MCNFPDHGWARMSTART:
 
             # --- D. 拥塞感知更新 (MWU) ---
             if b < batches - 1:
-                # [优化] 直接使用缓存的 edge_loads，复杂度 O(M) 而非 O(M*K)
-                # congestion = current_edge_loads / (capacities + 1e-6)
-                
-                # 合并计算步骤减少 kernel launches
-                # penalty = 1.0 + 2.0 * relu(load/cap - 1.0)
-                # weight = base * penalty
-                
-                # 利用 JIT friendly 的写法 (虽然这里没开 JIT)
-                congestion_ratio = current_edge_loads / (capacities + 1e-6)
-                overload = torch.relu_(congestion_ratio - 1.0) # In-place relu
-                
-                # 向量化计算新权重
-                penalty_factor = overload # 复用内存
-                penalty_factor.mul_(2.0).add_(1.0) # 1 + 2 * overload
-                
-                # update weights
-                current_edge_weights = base_cost * penalty_factor
-                # 确保数值稳定性 (max 是必要的，虽然理论上 penalty >= 1)
-                current_edge_weights = torch.maximum(current_edge_weights, base_cost)
+                self._update_capped_shifted_barrier_weights(
+                    current_edge_loads,
+                    capacities,
+                    base_cost,
+                    current_edge_weights,
+                    penalty_buffer,
+                    penalty_denominator,
+                )
 
         # --- E. 结果组装 ---
         final_edge_loads = current_edge_loads.clone()
@@ -1273,19 +1300,29 @@ class MCNFPDHGWARMSTART:
         X_final = demands * final_scale_selected
 
         # --- F. Dual 初始化 ---
-        # 确保 last_D 存在
-        if last_D is None: 
-            # Fallback for batches=0 case
-            D, _, _ = ws.parallel_bellman_ford_gpu(
+        # Dual 使用 base-cost shortest path potential，和原始 PDHG cost 对齐。
+        if base_D is None:
+            adj_matrix.fill_(float('inf'))
+            adj_matrix.diagonal().fill_(0.0)
+            adj_matrix[self.edges_src, self.edges_dst] = base_cost
+            base_D, _, _ = ws.parallel_bellman_ford_gpu(
                 adj_matrix, device=device, dtype=dtype
             )
-            last_D = D
-             
+
+        # 确保 last_D 存在
+        if last_D is None:
+            # Fallback for batches=0 case
+            last_D = base_D
+
         # Y[u, k] ~ dist(u, k_dst)
-        # last_D: (N, N), k_dst: (K,)
+        # base_D: (N, N), k_dst: (K,)
         # result: (N, K)
-        Y_matrix = last_D[:, k_dst] 
-        
+
+        # 跟随primal惩罚建立节点势能的Y_matrix
+        # Y_matrix = last_D[:, k_dst]
+        # 采用首次APSP初始化的节点势能的Y_matrix，避免后续批次的惩罚影响
+        Y_matrix = base_D[:, k_dst]
+
         # 处理 Inf
         finite_mask = torch.isfinite(Y_matrix)
         if finite_mask.any():
@@ -1336,7 +1373,3 @@ class MCNFPDHGWARMSTART:
 
         alpha_tensor = torch.tensor(alpha_selected, device=device, dtype=dtype)
         return x_final.reshape(-1), X_final, Y_matrix.reshape(-1) * alpha_tensor
-        # DUAL ONLY INIT TEST
-        #return torch.zeros_like(x_final.reshape(-1),device=device), torch.zeros_like(X_final,device=device), Y_matrix.reshape(-1)
-        #PRIMAL ONLY INIT TEST
-        # return x_final.reshape(-1), X_final, torch.zeros_like(Y_matrix.reshape(-1),device=device)
