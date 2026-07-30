@@ -380,7 +380,7 @@ class MCNFPDHGWARMSTART:
         tau=None,
         sigma=None,
         max_iter=200000,
-        tol=1e-4,
+        tol=1e-2,
         verbose=True,
         overrelax_rho=1.0,
         check_interval=300,
@@ -846,8 +846,11 @@ class MCNFPDHGWARMSTART:
         else:
             Y_matrix.zero_()
         
-        #return x_final.reshape(-1), X_final, Y_matrix.reshape(-1)
+        # PRIMAL-DUAL FULL INIT TEST
+        return x_final.reshape(-1), X_final, Y_matrix.reshape(-1)
+        
         # DUAL ONLY INIT TEST
         #return torch.zeros_like(x_final.reshape(-1),device=device), torch.zeros_like(X_final,device=device), Y_matrix.reshape(-1)
+        
         #PRIMAL ONLY INIT TEST
-        return x_final.reshape(-1), X_final, torch.zeros_like(Y_matrix.reshape(-1),device=device)
+        # return x_final.reshape(-1), X_final, torch.zeros_like(Y_matrix.reshape(-1),device=device)

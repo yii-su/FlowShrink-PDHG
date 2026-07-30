@@ -133,7 +133,7 @@ def parse_args():
         const="rel",
         help="use scale-invariant relative primal/dual residuals for convergence",
     )
-    parser.set_defaults(residual_mode="rel")
+    parser.set_defaults(residual_mode="abs")
     return parser.parse_args()
 
 
