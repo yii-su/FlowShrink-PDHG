@@ -1,0 +1,392 @@
+%%
+%% High Confidence Computing rewrite based on the CAS double-column template.
+%%
+
+\documentclass[a4paper,fleqn]{cas-dc}
+
+\usepackage[authoryear,longnamesfirst]{natbib}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{url}
+
+\begin{document}
+\let\WriteBookmarks\relax
+\def\floatpagepagefraction{1}
+\def\textpagefraction{.001}
+
+\shorttitle{History-Free Congestion-Aware Warm Start}
+\shortauthors{Yin et al.}
+
+\title[mode=title]{History-Free Congestion-Aware Warm Start for Scalable GPU Optimization of Large-Scale Multicommodity Network Flow}
+
+\author[1,2]{Jiaxuan Yin}[orcid=0009-0008-6533-1819]
+\ead{12433338@mail.sustech.edu.cn}
+\credit{Conceptualization, Methodology, Software, Investigation, Writing - original draft}
+
+\author[1,2]{De Dong}[orcid=0009-0003-1421-3947]
+\ead{12333431@mail.sustech.edu.cn}
+\credit{Software, Validation, Data curation, Writing - review and editing}
+
+\author[1,2]{Jiahuan Yin}[orcid=0009-0004-3915-168X]
+\ead{12533276@mail.sustech.edu.cn}
+\credit{Investigation, Validation, Visualization, Writing - review and editing}
+
+\author[3]{CheePeng Lim}[orcid=0000-0003-4191-9083]
+\ead{cplim@swin.edu.au}
+\credit{Supervision, Project administration, Writing - review and editing}
+
+\author[2,4]{Yong Zhang}[orcid=0000-0002-8730-3711]
+\cormark[1]
+\ead{zhangyong@siat.ac.cn}
+\credit{Supervision, Project administration, Methodology, Writing - review and editing}
+
+\affiliation[1]{organization={Southern University of Science and Technology},
+            city={Shenzhen},
+            state={Guangdong},
+            country={China}}
+
+\affiliation[2]{organization={Shenzhen University of Advanced Technology},
+            city={Shenzhen},
+            state={Guangdong},
+            country={China}}
+
+\affiliation[3]{organization={Swinburne University of Technology},
+            city={Melbourne},
+            state={Victoria},
+            country={Australia}}
+
+\affiliation[4]{organization={Shenzhen Institutes of Advanced Technology, Chinese Academy of Sciences},
+            city={Shenzhen},
+            state={Guangdong},
+            country={China}}
+
+\cortext[1]{Corresponding author}
+
+\begin{abstract}
+Large-scale intelligent infrastructures increasingly depend on optimization backends for resource allocation and network-flow decisions. In high-confidence computing, such backends must provide precise numerical solutions while keeping the computation traceable, reproducible, and adaptable to previously unseen instances. We propose a history-free congestion-aware warm start for GPU-accelerated primal-dual hybrid gradient (PDHG) methods applied to large-scale multicommodity network flow quadratic programs (MCNF-QP). Inspired by multiplicative-weights routing, the method repeatedly routes batched demands along congestion-penalized shortest paths, constructs an approximate primal flow, and initializes dual node potentials from the resulting distance labels. The initialization is deterministic under a fixed instance and configuration, requires neither historical solutions nor training data, and exposes an explicit construction process before PDHG refinement. To support scalable GPU execution, we further implement selective simplex projection, on-the-fly load accumulation, sparse path reconstruction, and blocked all-pairs shortest-path computation. Experiments on synthetic MCNF-QP instances with up to $2.0\times10^7$ dominant flow variables show that the proposed warm start reduces PDHG iterations by up to $30.14\%$ and improves end-to-end runtime by up to $1.390\times$ over cold-start PDHG. Under the evaluated configurations, it also reaches up to $1.864\times$ speedup over MPAX. On instances where Gurobi reference values are available, the warm-started solver keeps the worst-case normalized suboptimality below $1.09\times10^{-4}$. These results support the proposed initialization as a scalable and process-traceable component for high-confidence optimization workloads.
+\end{abstract}
+
+\begin{highlights}
+\item A history-free warm start initializes both primal flows and dual potentials for GPU PDHG on MCNF-QP.
+\item Congestion-penalized batched routing provides a deterministic and traceable initialization process without training data.
+\item GPU-oriented operators reduce projection, load accumulation, path reconstruction, and shortest-path memory overhead.
+\item Synthetic experiments show up to $30.14\%$ fewer PDHG iterations and up to $1.390\times$ runtime speedup over cold start.
+\end{highlights}
+
+\begin{keywords}
+High-confidence optimization \sep Multicommodity network flow \sep Primal-dual hybrid gradient \sep Warm start \sep GPU optimization \sep Traceable computation
+\end{keywords}
+
+\maketitle
+
+\section{Introduction}
+\label{sec:introduction}
+
+High-confidence computing emphasizes precise computing, process-traceable algorithms, and reliable software systems that can support demanding intelligent applications \citep{hccScope2026}. Optimization solvers are a natural backend for this setting because they translate high-level allocation, routing, scheduling, and control requirements into explicit numerical decisions. Their reliability, however, cannot be judged only by final runtime. A high-confidence optimization backend should also expose how an initial solution is produced, define measurable convergence criteria, and avoid hidden dependence on historical data that may be absent when a new network instance appears. These requirements connect numerical accuracy, computation traceability, deterministic execution under fixed configurations, and adaptability to previously unseen instances.
+
+Multicommodity network flow (MCNF) is a representative workload for such optimization backends. It models simultaneous routing of multiple demands over shared capacitated networks, and it appears in communication networks, logistics, transportation, and resource allocation systems \citep{ahuja1993network,hu1963multi,salimifard2022multicommodity}. We study a convex MCNF-QP formulation with elastic delivery. This formulation lets a solver trade delivered demand, routing cost, and capacity pressure while keeping the problem interpretable through flow conservation, capacity constraints, and objective values. The challenge is scale. For a graph with $m$ edges and $K$ commodities, the dominant flow variable has dimension $mK$; in our experiments this dimension reaches $2.0\times10^7$. Commercial CPU solvers can provide accurate references on small and medium cases, but memory and runtime become limiting as the commodity-edge tensor grows. First-order primal-dual methods, especially PDHG and its modern variants, are attractive because their matrix-vector and projection operations map well to GPUs \citep{chambolle2011firstOrder,esser2010generalFramework,applegate2021PDLP,lu2025cupdlp,lu2026rapdhg,huang2025restarted}.
+
+The remaining bottleneck is initialization. A cold-start PDHG run begins from zero primal and dual variables, so early iterations must simultaneously discover source-destination topology, build flow, adjust node potentials, and satisfy capacity projections. Existing warm-start strategies are not always suitable for high-confidence computing. Historical or perturbation-based strategies assume related solved instances; learning-based approaches require training data and introduce an additional model whose behavior may be hard to interpret; graph-coarsening and homotopy strategies add preprocessing phases whose cost and parallel efficiency can dominate at large scale \citep{walshaw2004multilevel,chen2022graphcoarseningreview,wei2018homotopysmoothing,lu2024restarted,liu2024keep,zhang2023learningcolumngeneration}. A warm start for high-confidence optimization should instead be history-free, deterministic under fixed inputs, auditable at the algorithmic level, and cheap enough to improve end-to-end solving time.
+
+We propose a history-free congestion-aware warm start for GPU PDHG on large-scale MCNF-QP. The central idea is to use congestion-penalized routing as an explicit approximation process before running the accurate PDHG solver. The warm start splits demand into batches, repeatedly computes shortest paths under current congestion penalties, accumulates approximate flows, and initializes dual variables from the final distance potentials. The primal initialization gives PDHG a nonzero routing structure; the dual initialization gives the equality constraints initial node potentials consistent with the routed paths. This design is inspired by multiplicative-weights methods for multicommodity flow \citep{shahrokhi1990mwuinmaxflow,radzik1996mwumulticommodityflow,fleischer2000mwuindependentmcnf,fleischer2002mwugeneralizedflow,garg2007classicMWU}, but it is used here as a practical one-shot initialization for a GPU first-order solver rather than as a standalone approximation algorithm.
+
+Our contributions are as follows. First, we formulate history-free primal-dual warm starting as a high-confidence optimization strategy: the initialization is deterministic for fixed problem data and parameters, does not use training data or historical solutions, and produces an auditable routing trace before PDHG refinement. Second, we design a congestion-aware batched routing mechanism that initializes both commodity-edge flows and dual node potentials. Third, we implement GPU-oriented operators, including selective simplex projection, on-the-fly load accumulation, sparse path reconstruction, and blocked Bellman-Ford all-pairs shortest paths. Fourth, we evaluate the method on synthetic MCNF-QP instances across three seeds, compare against cold-start PDHG and MPAX, analyze normalized suboptimality and residual trajectories, and report ablations for primal-only, dual-only, and full warm starts. The results show benefits on most medium and large instances while also identifying small-scale cases where warm-start overhead or trajectory effects reduce the advantage.
+
+\section{Background and Related Studies}
+\label{sec:background}
+
+\subsection{High-confidence optimization requirements}
+\label{subsec:hcc-requirements}
+
+We use high-confidence optimization as an operational requirement rather than as a vague claim. In this work, precision means that the solver reports convergence residuals and objective accuracy against a high-quality reference when such a reference is available. Traceability means that the initialization is produced by explicit routing and distance computations rather than by an opaque learned model. Deterministic behavior means that the algorithmic path and iteration counts are reproducible under fixed seeds, problem data, solver parameters, precision, and GPU execution configuration. Adaptability means that initialization does not require a solved predecessor instance. These requirements align with broader reproducibility and benchmarking principles for computational research and parallel systems \citep{barr1995designing,hoefler2015scientific,sandve2013ten,acm2020artifactBadging}.
+
+Numerical determinism on GPUs requires a careful boundary. Floating-point arithmetic and parallel reductions can produce hardware- and order-dependent roundoff differences \citep{goldberg1991floating,higham2002accuracy,collange2015numerical,demmel2013summation}. We therefore do not claim bitwise equivalence across hardware or software stacks. Our claim is narrower: for a fixed environment, seeded synthetic instance, solver tolerance, and deterministic warm-start configuration, the initialization procedure and PDHG stopping iteration are reproducible in the recorded experiments. This boundary is important for high-confidence computing because overclaiming reproducibility can be as misleading as hiding stochastic components.
+
+\subsection{Multicommodity network flow and convex optimization}
+\label{subsec:mcnf-related}
+
+MCNF generalizes single-commodity flow by coupling multiple source-destination demands through shared edge capacities. Classical network-flow formulations provide the conservation, capacity, and reduced-cost language used throughout this work \citep{ahuja1993network,hu1963multi}. Modern MCNF variants include convex cost functions, elastic demand, aggregation strategies, and application-specific constraints \citep{ouorou2000survey,salimifard2022multicommodity,ouorou2001elasticdemand,karakostas2009edge,yin2020network,zhang2025PDMCF}. The elastic-delivery MCNF-QP used here is a controlled convex workload: it keeps the network-flow structure visible while allowing partial delivery when capacity constraints make full delivery costly or infeasible.
+
+First-order primal-dual methods are well suited to these large convex formulations because they avoid Hessian factorization and rely on repeated sparse linear operators and proximal projections \citep{chambolle2011firstOrder,esser2010generalFramework,boyd2004convex}. PDLP and cuPDLP show that restarted PDHG-style methods can solve large LP instances effectively on modern hardware \citep{applegate2021PDLP,applegate2025pdlp,lu2025cupdlp}. Recent QP-oriented variants and JAX-based mathematical programming systems extend this trend beyond LP \citep{lu2026rapdhg,huang2025restarted,lu2024mpax}. Most relevant to this work, PDMCF applies PDHG with a destination-aggregated formulation to all-pairs MCNF on GPUs \citep{zhang2025PDMCF}. PDMCF reports a perturbation-based warm start that reuses primal-dual state from a solved predecessor instance with perturbed weights. Because the warm start requires solving the perturbed instance from scratch, its overhead is itself a cold-start PDHG run on a different problem, and the paper does not report end-to-end wall-clock acceleration that includes this initialization cost. General-purpose GPU solvers, moreover, do not necessarily exploit the shortest-path and congestion structure of MCNF instances when constructing an initial state.
+
+\subsection{Warm starts and GPU graph computation}
+\label{subsec:warm-related}
+
+Warm-start methods can reduce the number of first-order iterations when they provide a primal-dual state aligned with the problem geometry. Existing approaches have different limitations for the setting studied here. Coarsening methods build and solve a hierarchy before interpolation \citep{walshaw2004multilevel,chen2022graphcoarseningreview}. Homotopy and restart schemes solve related intermediate problems or repeatedly reset the first-order trajectory \citep{wei2018homotopysmoothing,lu2024restarted}. Learning-based methods can predict flows, columns, or multipliers, but their confidence depends on training distribution, data quality, and interpretability \citep{liu2024keep,zhang2023learningcolumngeneration}. The PDMCF solver \citep{zhang2025PDMCF} adopts a perturbation-based warm start: it solves a perturbed instance to obtain a feasible primal-dual state, then reuses that state to accelerate the original problem. This strategy requires a solved predecessor instance (history-dependent) and incurs a cold-start compute cost as initialization overhead; wall-clock speedup including the warm-start phase is not reported. Approximation algorithms based on multiplicative weights provide a different lens: congestion-aware routing can construct useful flow structure through explicit path choices \citep{shahrokhi1990mwuinmaxflow,radzik1996mwumulticommodityflow,fleischer2000mwuindependentmcnf,fleischer2002mwugeneralizedflow,garg2007classicMWU}.
+
+GPU graph computation provides the system substrate for this design. Parallel shortest-path algorithms and GPU graph-processing frameworks show that path computations can benefit from the memory bandwidth and parallelism of modern accelerators \citep{harish2007accelerating,davidson2014workEfficient,wang2016gunrock}. Direct all-pairs shortest-path implementations can still exceed GPU memory because dense min-plus relaxations materialize large intermediate tensors. Blocked APSP variants reduce this pressure by partitioning the relaxation over destinations or tiles \citep{matsumoto2012blockedApsp}. Our warm start uses this idea inside an MCNF-QP solver pipeline, coupling blocked shortest paths with sparse path reconstruction and PDHG initialization.
+
+\section{Problem Formulation and Solver Backbone}
+\label{sec:formulation}
+
+We model the network as a directed graph $G=(V,E)$ with $n=|V|$ nodes and $m=|E|$ edges. The incidence matrix is $A\in\mathbb{R}^{n\times m}$, where $A_{ve}=-1$ if edge $e$ leaves node $v$, $A_{ve}=1$ if it enters node $v$, and $A_{ve}=0$ otherwise. Edge capacities are $c\in\mathbb{R}_{++}^{m}$, and transportation costs are $p\in\mathbb{R}_{++}^{m}$. For commodity $k\in\{1,\ldots,K\}$, the source and destination are $s_k$ and $t_k$, the target demand is $d_k>0$, the delivered amount is $X_k\ge0$, and the commodity-edge flow is $x_k\in\mathbb{R}_{+}^{m}$. Let $f_k\in\mathbb{R}^{n}$ denote the source-destination vector with $(f_k)_{s_k}=-1$, $(f_k)_{t_k}=1$, and zero elsewhere.
+
+The elastic-delivery MCNF-QP is
+\begin{align}
+\min_{\{x_k\},X}\quad
+    & \sum_{k=1}^{K} w_k (X_k-d_k)^2 + \sum_{k=1}^{K} p^\top x_k \notag\\
+\text{s.t.}\quad
+    & A x_k = X_k f_k,\quad k=1,\ldots,K, \label{eq:mcnf-conservation}\\
+    & \sum_{k=1}^{K} x_{e,k} \le c_e,\quad e=1,\ldots,m, \label{eq:mcnf-capacity}\\
+    & x_k\ge0,\quad X_k\ge0,\quad k=1,\ldots,K. \notag
+\end{align}
+The quadratic term penalizes undelivered demand, while the linear term accounts for routing cost. The edge-capacity constraints couple commodities and create the main projection cost in PDHG.
+
+To write the PDHG updates compactly, stack $x=[x_1;\ldots;x_K]\in\mathbb{R}^{mK}$ and $X=[X_1,\ldots,X_K]^\top$. Let $\mathcal{A}=I_K\otimes A$, and let $S$ be the block-diagonal source-destination matrix whose $k$-th block maps $X_k$ to $X_k f_k$. The equality constraint is
+\begin{equation}
+    \mathcal{A}x-SX=0.
+\end{equation}
+The capacity and non-negativity constraints are absorbed into an indicator function $\mathcal{I}(x)$. With $u=[x;X]$ and $F=[\mathcal{A},-S]$, the saddle-point form is
+\begin{equation}
+    \min_{x,X}\max_Y\;
+    \sum_{k=1}^{K} w_k(X_k-d_k)^2 + p^\top\sum_{k=1}^{K}x_k
+    + \mathcal{I}(x) + Y^\top(\mathcal{A}x-SX),
+\end{equation}
+where $Y\in\mathbb{R}^{nK}$ contains the dual node potentials for flow conservation.
+
+At iteration $\ell$, PDHG updates the dual variable by a gradient ascent step on the equality residual, and then applies proximal updates to $x$ and $X$:
+\begin{align}
+\bar{x}^{\ell} &= x^\ell+\rho(x^\ell-x^{\ell-1}),\notag\\
+\bar{X}^{\ell}&=X^\ell+\rho(X^\ell-X^{\ell-1}), \notag\\
+Y^{\ell+1} &= Y^\ell+\sigma(\mathcal{A}\bar{x}^{\ell}-S\bar{X}^{\ell}), \notag\\
+x^{\ell+1} &=
+\operatorname{Proj}_{\mathcal{C}x\le c,\;x\ge0}
+\bigl(x^\ell-\tau\mathcal{A}^{\top}Y^{\ell+1}-\tau \tilde{p}\bigr), \label{eq:pdhg-x}\\
+X^{\ell+1}_k &=
+\frac{X^\ell_k+\tau f_k^\top Y^{\ell+1}_k+2\tau w_k d_k}{1+2\tau w_k}. \notag
+\end{align}
+Here $\rho$ is the over-relaxation parameter, $\tau$ and $\sigma$ are primal and dual step sizes, $\tilde{p}=\mathbf{1}_K\otimes p$, and $\mathcal{C}x=\sum_k x_k$. The $x$ update decomposes over edges into scaled simplex projections. The experiments use absolute primal and dual residuals and stop when $\max(r_p,r_d)<10^{-2}$.
+
+\section{History-Free Congestion-Aware Warm Start}
+\label{sec:warm-start}
+
+\subsection{Design philosophy}
+\label{subsec:design-philosophy}
+
+The warm start is designed as a high-confidence initialization rather than as a black-box accelerator. Table~\ref{tab:hcc-design} summarizes the connection between the requirement and the algorithmic design. The accurate solver remains PDHG; the warm start only supplies an initial state. Traceability comes from explicit shortest-path routing and recorded congestion updates. Determinism follows from fixed problem data, fixed batches, fixed penalty parameters, and no learned component. Adaptability follows from not using historical solutions.
+
+\begin{table}[t]
+\caption{Operational high-confidence requirements and corresponding warm-start design choices.}
+\label{tab:hcc-design}
+\centering
+\begin{tabular}{p{0.30\columnwidth}p{0.62\columnwidth}}
+\toprule
+Requirement & Design choice \\
+\midrule
+Precision & PDHG performs final optimization with explicit residual stopping. \\
+Traceability & Batched shortest-path routing and congestion penalties define every initialization step. \\
+Determinism & Fixed inputs and parameters produce a fixed algorithmic initialization; no stochastic training is used. \\
+Adaptability & The warm start is history-free and does not require solved predecessor instances. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Congestion-aware routing}
+\label{subsec:routing}
+
+The warm start divides each demand $d_k$ into $B_{\mathrm{warm}}$ equal batches. The main experiments use $B_{\mathrm{warm}}=10$ unless otherwise specified, and Section~\ref{subsec:bwarm-sensitivity} studies $B_{\mathrm{warm}}\in\{1,5,10,20\}$ on representative instances. The case $B_{\mathrm{warm}}=1$ is a history-free shortest-path initialization without congestion feedback, so it isolates the benefit of congestion-aware rerouting from the benefit of merely starting from nonzero paths. At batch $b$, shortest paths are computed using edge weights that penalize current overload. Let $L_e^{(b-1)}$ be the accumulated load on edge $e$ after previous batches. We use
+\begin{equation}
+    q_e^{(b)} =
+    p_e\left(1+\alpha\max\left\{0,\frac{L_e^{(b-1)}}{c_e+\epsilon}-1\right\}\right),
+    \label{eq:penalty}
+\end{equation}
+where $q_e^{(b)}$ is the routing weight, $\alpha$ is the congestion penalty, and $\epsilon$ prevents division by zero. The linear-rectified penalty is cheaper and more numerically stable on GPUs than an exponential update, while still discouraging repeated routing through overloaded edges. Each batch computes shortest-path distance labels and predecessors, reconstructs one path for each commodity, and accumulates both commodity-specific flow and total edge load.
+
+Batched routing is essential for initialization quality. A single-batch ($B_{\mathrm{warm}}=1$) routing step routes the full demand without congestion feedback: all commodities pick the same cost-minimizing edges simultaneously, causing severe overload on bottleneck edges and producing an approximate flow that is far from capacity-feasible. Multi-batch routing mitigates this by iteratively adjusting path choices according to accumulated load: later batches reroute demand around congested edges, progressively reducing capacity constraint violations in the accumulated flow. This mechanism mirrors the iterative load balancing in multiplicative-weights algorithms, but here it is used as a one-shot construction whose overhead is far below a full PDHG solve.
+
+\begin{algorithm}[t]
+\caption{History-Free Congestion-Aware Warm Start}
+\label{alg:warm-start}
+\begin{algorithmic}[1]
+\REQUIRE Graph $G=(V,E)$, demands $d$, capacities $c$, costs $p$, batches $B_{\mathrm{warm}}$, penalty $\alpha$, scaling $\gamma$
+\ENSURE Initial primal flow $x^0$, delivery $X^0$, and dual potentials $Y^0$
+\STATE Initialize $\hat{x}\leftarrow0\in\mathbb{R}^{m\times K}$, $L\leftarrow0\in\mathbb{R}^{m}$, and $q\leftarrow p$.
+\FOR{$b=1,\ldots,B_{\mathrm{warm}}$}
+    \STATE Compute GPU all-pairs shortest-path distances $\mathcal{D}^{(b)}$ and predecessors $\mathcal{P}^{(b)}$ using weights $q$.
+    \FOR{each commodity $k$ in parallel}
+        \STATE Reconstruct the path from $s_k$ to $t_k$ using $\mathcal{P}^{(b)}$.
+        \STATE Add $d_k/B_{\mathrm{warm}}$ to $\hat{x}_{e,k}$ for every edge $e$ on the path.
+        \STATE Add $d_k/B_{\mathrm{warm}}$ to $L_e$ for every edge $e$ on the path.
+    \ENDFOR
+    \STATE Update routing weights $q$ by Eq.~\eqref{eq:penalty}.
+\ENDFOR
+\STATE Set $x^0\leftarrow\gamma\hat{x}$ and $X^0_k\leftarrow\gamma d_k$ for all commodities.
+\STATE Set $Y^0_{u,k}\leftarrow\mathcal{D}^{(B_{\mathrm{warm}})}_{u,t_k}$ for every node $u$ and commodity $k$.
+\RETURN $x^0$, $X^0$, $Y^0$.
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Primal and dual initialization}
+\label{subsec:primal-dual-init}
+
+The primal initialization gives PDHG a nonzero routing structure. The accumulated path-flow tensor $\hat{x}$ is not guaranteed to be globally feasible because path choices are approximate and commodities are coupled through capacities. We therefore scale it by $\gamma\in(0,1]$:
+\begin{equation}
+    x^0=\gamma\hat{x},\qquad X^0_k=\gamma d_k.
+\end{equation}
+This choice keeps the delivered amount consistent with the routed batch volume while leaving PDHG to enforce capacity and conservation through its projection and equality-residual updates.
+
+The dual initialization uses the final distance labels. For commodity $k$, the equality dual $Y_{\cdot,k}$ is initialized by distances to the destination $t_k$:
+\begin{equation}
+    Y^0_{u,k}=\mathcal{D}^{(B_{\mathrm{warm}})}_{u,t_k}.
+    \label{eq:dual-init}
+\end{equation}
+This gives the equality constraints an initial potential field rather than starting all potentials at zero. The construction follows the reduced-cost intuition behind shortest paths: potential differences encode approximate path costs under the current congestion-penalized weights. Since the capacity constraints are handled by projection in Eq.~\eqref{eq:pdhg-x}, we do not introduce separate explicit capacity dual variables.
+
+\subsection{Complexity and traceability}
+\label{subsec:complexity}
+
+For $B_{\mathrm{warm}}$ batches, the warm-start time is dominated by shortest-path computation and path reconstruction. In the dense worst case, blocked Bellman-Ford-style APSP requires $O(B_{\mathrm{warm}}n^3)$ min-plus relaxation work. Its memory footprint is controlled by processing destination blocks of size $B_{\mathrm{blk}}$, reducing the largest intermediate from $O(n^3)$ to $O(n^2B_{\mathrm{blk}})$. Path reconstruction adds work proportional to the total number of reconstructed path edges, which is typically much smaller than scanning the full $mK$ flow tensor. The trace is compact: fixed inputs, fixed batch count, fixed penalty, distance labels, predecessor links, and load updates fully determine the initialization.
+
+\section{High-Performance GPU Realization}
+\label{sec:gpu-realization}
+
+\subsection{GPU execution workflow}
+\label{subsec:workflow}
+
+The GPU workflow contains two phases. The first phase constructs $x^0$, $X^0$, and $Y^0$ through Algorithm~\ref{alg:warm-start}. The second phase runs PDHG from that state until the residual stopping criterion is met. Both phases operate in double precision in the reported experiments. The warm-start phase is intentionally one-shot: after the initial state is produced, all remaining accuracy is obtained by the same PDHG solver used for cold start. This separation makes the contribution auditable because the warm start can be inspected independently from the convergence criterion.
+
+\subsection{Memory-efficient projections and load updates}
+\label{subsec:memory-operators}
+
+The projection in Eq.~\eqref{eq:pdhg-x} decomposes by edge. For edge $e$, the intermediate vector over commodities must be projected onto
+\begin{equation}
+    \Delta(c_e)=\{z\in\mathbb{R}_+^K:\mathbf{1}^\top z\le c_e\}.
+\end{equation}
+Sorting-based simplex projection is efficient for moderate $K$ and maps well to GPU primitives \citep{held1974validation,duchi2008efficient,condat2016fast}. We reduce unnecessary sorting by first checking whether the nonnegative part already satisfies the capacity. If $\sum_k \max(u_{e,k},0)\le c_e$, the projection reduces to elementwise nonnegativity. Only active edges execute the full scaled-simplex projection. This active-set screening is a standard optimization idea \citep{nocedal1999numerical}, but here it is specialized to the edge-wise structure of MCNF.
+
+The warm-start flow construction avoids repeated dense reductions over $mK$. During path reconstruction, the implementation immediately accumulates the total edge load $L_e$ while updating the sparse set of commodity-edge entries touched by reconstructed paths. Active path masks remove commodities that already reached their source during backtracking. In-place updates reduce temporary allocations and keep the warm-start overhead small relative to the PDHG loop.
+
+\subsection{Blocked shortest-path computation}
+\label{subsec:blocked-apsp}
+
+A naive GPU APSP relaxation can require an intermediate tensor of shape $(n,n,n)$, which is infeasible at $n=1000$ in double precision. We implement a blocked Bellman-Ford-style relaxation that partitions the destination dimension. With block size $B_{\mathrm{blk}}$, each block uses an intermediate of shape $(n,n,B_{\mathrm{blk}})$, reducing peak memory from $O(n^3)$ to $O(n^2B_{\mathrm{blk}})$. This design follows the same memory-locality principle as blocked APSP algorithms on CPU-GPU systems \citep{matsumoto2012blockedApsp}. In our implementation, $B_{\mathrm{blk}}=128$ keeps the $n=1000$ warm-start construction within GPU memory while preserving enough parallelism for high throughput.
+
+\subsection{Scalability and reproducibility boundaries}
+\label{subsec:scalability-boundary}
+
+The implementation targets single-GPU scalability. It scales over the dominant flow dimension $mK$ through parallel PDHG operators and over shortest-path work through blocked GPU relaxations. It does not use multi-GPU communication, distributed graph partitioning, or learned routing models. These choices keep the computation traceable but also define the boundary of the current system. Extremely large graphs, highly irregular topologies, or deployment-specific traffic distributions may require multi-GPU designs or topology-specific parameter tuning. We treat such extensions as future work rather than as evidence supported by the current experiments.
+
+\section{Experimental Evaluation}
+\label{sec:experiments}
+
+\subsection{Setup}
+\label{subsec:setup}
+
+The evaluation uses synthetic MCNF-QP instances generated from random geometric $k$-nearest-neighbor graphs \citep{penrose2003randomGeometric}. Synthetic graphs let us control graph size, neighbor count, commodity count, capacity pressure, and demand distribution, but they are not evidence of deployment performance on real transportation or traffic networks. Each problem size is generated under three random seeds. The graph is weakly connected by construction. Edge costs are sampled uniformly from $[0.5,5]$, commodity demands from $[1,10]$, capacities from $U[\bar{d},3\bar{d}]$, and commodity weights are scaled by $300$ to make partial-delivery penalties nontrivial.
+
+Experiments are run on a workstation with an NVIDIA GeForce RTX 4090 with 48 GB VRAM, an Intel Core i7-13700 CPU, 16 cores, and 32 GB RAM. All GPU solvers use float64 precision. We compare full warm-start PDHG against cold-start PDHG and MPAX \citep{lu2024mpax}. Gurobi 13.0.0 is used as the reference solver where it returns a solution within the time limit. GPU solvers have a 120-second time limit, and CPU reference runs have a 3600-second time limit. Each solver is executed ten times per instance in the logs; the reported timing tables use averaged measured runs. For a fixed instance and solver configuration, iteration counts are deterministic in the recorded environment.
+
+We report runtime, warm-start overhead, PDHG iterations, normalized suboptimality, residual trajectories, and ablations. The normalized suboptimality is
+\begin{equation}
+    \frac{|f-f^\star|}{|f^\star|},
+\end{equation}
+where $f^\star$ is the Gurobi reference objective when available. The residual figures use seed $1$, round $1$, and the three representative cases are: $(N,k,K)=(200,10,200)$, $(500,20,500)$, and $(1000,20,1000)$.
+
+\subsection{Overall acceleration}
+\label{subsec:overall-acceleration}
+
+Tables~\ref{seed1timeiter}--\ref{seed3timeiter} report the latest timing and iteration results for the three seeds. The warm-start time is split into initialization and PDHG loop time; total time is their sum. Across all reported configurations, the warm-start overhead ratio has a maximum of $10.87\%$ and a median of $2.32\%$. The largest cold-start speedup is $1.390\times$ on the $(N,k,K)=(200,10,200)$ seed-$3$ case. The largest MPAX speedup is $1.864\times$ on the $(500,20,500)$ seed-$2$ case. The largest iteration reduction is $30.14\%$ on the $(1000,20,500)$ seed-$3$ case.
+
+\input{speedup_and_loop_seed=1.tex}
+\input{speedup_and_loop_seed=2.tex}
+\input{speedup_and_loop_seed=3.tex}
+
+The gains are more reliable on medium and large instances than on the smallest ones. This pattern matches the design goal: warm-start construction has a fixed cost, and the benefit becomes clearer when cold-start PDHG spends many iterations discovering routing structure. Figure~\ref{fig:runtime-seeds} shows the runtime comparison across the three seeds. The tables provide the precise values; the figure makes the scale trend visible.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.96\textwidth]{runtime_seed=1.png}
+\includegraphics[width=0.96\textwidth]{runtime_seed=2.png}
+\includegraphics[width=0.96\textwidth]{runtime_seed=3.png}
+\caption{Runtime comparison among warm-start PDHG, cold-start PDHG, and MPAX across three random seeds. Values are generated from the latest results in the repository; the corresponding numeric tables are Tables~\ref{seed1timeiter}--\ref{seed3timeiter}.}
+\label{fig:runtime-seeds}
+\end{figure*}
+
+\subsection{Numerical accuracy and residual behavior}
+\label{subsec:accuracy-residual}
+
+Table~\ref{precision_worst_case} reports worst-case normalized suboptimality over all seeds for the cases where Gurobi reference values are available. The warm-started PDHG solver keeps the worst-case normalized gap below $1.09\times10^{-4}$ on these instances. Cold-start PDHG reaches comparable objective quality, with worst-case gap below $1.68\times10^{-4}$. MPAX remains within the $10^{-4}$ to $10^{-3}$ range under the evaluated time and tolerance settings. These numbers support the interpretation that the warm start accelerates convergence without replacing the accuracy role of PDHG.
+
+\input{normalized_suboptimality.tex}
+
+Residual trajectories provide a more direct view of the initialization effect, but the effect depends on how the batched routing is constructed. The next subsection therefore separates final objective accuracy from the initialization trade-off induced by $B_{\mathrm{warm}}$.
+
+\subsection{Sensitivity to warm-start batches}
+\label{subsec:bwarm-sensitivity}
+
+The batch count controls a trade-off between initialization work and the amount of congestion adaptation available before PDHG begins. Tables~\ref{tab:bwarm-runtime-small}--\ref{tab:bwarm-runtime-large} report representative seed-$1$ cases at small, medium, and large scales. The single-batch setting is the naive shortest-path initialization: it creates nonzero path flows, but it has no opportunity to react to overloaded edges. Increasing $B_{\mathrm{warm}}$ adds congestion-aware rerouting steps, which generally reduces the PDHG loop time and stopping iteration. The cost is a larger warm-start phase. On the large case, for example, the loop time decreases from $64.753$ s at $B_{\mathrm{warm}}=1$ to $57.145$ s at $B_{\mathrm{warm}}=20$, while initialization grows from $0.395$ s to $6.732$ s. The best total time among the tested values is therefore not always achieved by the largest batch count: the best tested total occurs at $B_{\mathrm{warm}}=20$ for the small case, $B_{\mathrm{warm}}=10$ for the medium case, and $B_{\mathrm{warm}}=5$ for the large case.
+
+\input{experiments/sensitivity_b_warm/tables/sensitivity_b_warm_runtime_small.tex}
+\input{experiments/sensitivity_b_warm/tables/sensitivity_b_warm_runtime_medium.tex}
+\input{experiments/sensitivity_b_warm/tables/sensitivity_b_warm_runtime_large.tex}
+
+The sensitivity study also preserves final objective quality. Table~\ref{tab:bwarm-normalized-suboptimality} compares normalized suboptimality for the small and medium representative cases, where Gurobi reference objectives are available. Across $B_{\mathrm{warm}}\in\{1,5,20\}$, the normalized gaps remain below $4.72\times10^{-5}$ for the small case and below $2.01\times10^{-5}$ for the medium case. This indicates that the batch count mainly changes the path that PDHG takes to convergence, while final accuracy remains governed by the same residual stopping criterion and objective evaluation.
+
+\input{experiments/sensitivity_b_warm/tables/sensitivity_b_warm_normalized_suboptimality.tex}
+
+Figures~\ref{fig:residual-small}--\ref{fig:residual-large} place cold start and all tested warm-start batch counts on the same axes for each representative size. The comparison clarifies the role of congestion awareness. The naive $B_{\mathrm{warm}}=1$ initialization already improves the primal state over cold start on all three cases, but it can leave the dual residual close to or above the cold-start level because all commodities are routed before any congestion feedback is applied. Multi-batch routing lowers both initial residuals more consistently. For $B_{\mathrm{warm}}=10$, the initial primal residual is reduced by factors of $3.78$, $5.13$, and $4.29$ on the small, medium, and large cases, while the initial dual residual is reduced by factors of $3.33$, $4.72$, and $3.68$. The stopping iterations follow the same trend: cold start requires $7200$, $17100$, and $24000$ iterations, whereas the best tested warm-start settings require $5700$, $13500$, and $18900$ iterations. The residual plots also show the limit of the effect. Once the trajectory approaches the tolerance, capacity projection, step-size adaptation, and the discrete check interval determine the last part of convergence.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.96\textwidth]{experiments/sensitivity_b_warm/figures/residual_compare_small_200_10_200_seed1_round1.png}
+\caption{Batch-count sensitivity of residual trajectories for the small representative case $(N,k,K)=(200,10,200)$, seed $1$, round $1$. The figure compares cold start with warm starts using $B_{\mathrm{warm}}\in\{1,5,10,20\}$ on shared log-scale residual axes.}
+\label{fig:residual-small}
+\end{figure*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.96\textwidth]{experiments/sensitivity_b_warm/figures/residual_compare_medium_500_20_500_seed1_round1.png}
+\caption{Batch-count sensitivity of residual trajectories for the medium representative case $(N,k,K)=(500,20,500)$, seed $1$, round $1$. The best tested stopping iteration is $13500$ at $B_{\mathrm{warm}}=10$, compared with $17100$ for cold start.}
+\label{fig:residual-medium}
+\end{figure*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.96\textwidth]{experiments/sensitivity_b_warm/figures/residual_compare_large_1000_20_1000_seed1_round1.png}
+\caption{Batch-count sensitivity of residual trajectories for the large representative case $(N,k,K)=(1000,20,1000)$, seed $1$, round $1$. More batches reduce the stopping iteration, but the runtime table shows that initialization overhead creates a nonmonotone total-time trade-off.}
+\label{fig:residual-large}
+\end{figure*}
+
+\subsection{Ablation study}
+\label{subsec:ablation}
+
+The ablation compares cold start, primal-only warm start, dual-only warm start, and full primal-dual warm start. Tables~\ref{ablation1timeiter}--\ref{ablation3timeiter} use the latest ablation data for all three seeds. The full warm start gives the best runtime on $21$ of the $30$ seed-size combinations, while dual-only warm start accounts for the remaining best-runtime cases. Primal-only warm start is rarely competitive, which indicates that injecting approximate flow without a compatible potential field can leave PDHG with substantial reshaping work under the capacity projection.
+
+\input{speedup_and_loop_ablation_seed=1.tex}
+\input{speedup_and_loop_ablation_seed=2.tex}
+\input{speedup_and_loop_ablation_seed=3.tex}
+
+The ablation supports the primal-dual design. Dual potentials alone can accelerate the equality-residual dynamics, and this explains why dual-only warm start is often strong. Full warm start is more robust because it supplies both a routed primal structure and a compatible potential field. The effect is clearest for medium and large instances, where the cost of building the initialization is amortized over a longer PDHG trajectory.
+
+\subsection{When warm start does not help}
+\label{subsec:failure-boundary}
+
+The warm start is not universally beneficial. On the smallest configurations, initialization overhead and discrete stopping intervals can dominate. For example, the seed-$3$ $(100,10,50)$ case requires $3300$ warm-start iterations versus $3000$ cold-start iterations, a $10\%$ increase, even though the runtime remains close. Other small cases show zero iteration reduction. These cases do not invalidate the method, but they define its practical boundary: when cold-start PDHG already converges quickly, a routing-based initialization may not recover its construction cost.
+
+The boundary also depends on problem structure. The primal warm start can create approximate flows that violate capacities and must be reshaped by the projection operator. If the routed paths concentrate on bottleneck edges, the initialization may lower equality residuals while still leaving substantial capacity correction. This observation motivates future sensitivity studies on batch count, penalty strength, scaling factor, and topology irregularity.
+
+\section{Data, Code, and Reproducibility}
+\label{sec:reproducibility}
+
+The evaluation is designed to keep each reported result traceable to local artifacts. The main timing, iteration, and suboptimality tables are loaded directly from the repository's latest \texttt{*.tex} result tables. The batch-sensitivity tables and combined residual figures are generated from \texttt{experiments/sensitivity\_b\_warm/} by \texttt{scripts/collect\_sensitivity\_b\_warm.py} and \texttt{scripts/make\_sensitivity\_b\_warm\_artifacts.py}. The corresponding logs record problem size, seed, precision, device, residual mode, warm-start batch count, iteration traces, final residuals, runtime, and objective values. The synthetic generator is seed-controlled. These artifacts support process traceability, but they do not replace final artifact packaging or cross-platform reproducibility checks.
+
+\section{Limitations and Future Work}
+\label{sec:limitations}
+
+The main evidence boundary is the synthetic workload. Random geometric $k$-nearest-neighbor graphs provide controlled scalability tests, but they do not capture all structure present in real logistics, SDN, or infrastructure networks. The current solver is also single-GPU. Scaling to larger graphs may require multi-GPU shortest-path computation, partitioned PDHG operators, or memory-aware decomposition. The batch-sensitivity study covers representative seed-$1$ instances and shows the initialization-convergence trade-off for $B_{\mathrm{warm}}\in\{1,5,10,20\}$, but it is not a full hyperparameter sweep. Sensitivity to the congestion penalty, primal-flow scaling factor, and topology irregularity remains open. Finally, deterministic behavior is claimed only for fixed seeds and fixed execution environments; bitwise reproducibility across GPU architectures is outside the current evidence.
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+We presented a history-free congestion-aware warm start for GPU-accelerated PDHG on large-scale MCNF-QP. The method builds an explicit primal-dual initialization through congestion-penalized batched routing and distance-potential construction, avoiding historical solutions and training data. GPU-oriented implementation choices keep the warm-start overhead small enough for medium and large instances, while PDHG remains responsible for final accuracy. Experiments with the latest synthetic data show up to $30.14\%$ fewer PDHG iterations, up to $1.390\times$ end-to-end speedup over cold start, and up to $1.864\times$ speedup over MPAX under the evaluated configurations. The batch-sensitivity study further shows that congestion-aware multi-batch routing improves over naive single-batch shortest-path initialization, while larger batch counts face diminishing returns from initialization overhead. The results support the method as a traceable and scalable initialization strategy for high-confidence optimization workloads, with clear boundaries around small instances, synthetic-only evidence, and single-GPU execution.
+
+\printcredits
+
+\bibliographystyle{cas-model2-names}
+\bibliography{cas-refs}
+
+\end{document}

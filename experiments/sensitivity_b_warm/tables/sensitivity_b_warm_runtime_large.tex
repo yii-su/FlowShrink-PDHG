@@ -1,0 +1,17 @@
+\begin{table}[t]
+\centering
+\caption{Sensitivity of warm-start batch count on the large representative case $(N,k,K)=(1000,20,1000)$, seed $1$.}
+\label{tab:bwarm-runtime-large}
+\begin{tabular}{c cccc c}
+\toprule
+$B_{\mathrm{warm}}$ & init (s) & loop (s) & total (s) & init/total (\%) & PDHG iter.\\
+\midrule
+$1$ & 0.395 & 64.753 & 65.156 & 0.61 & 21600\\
+$5$ & 1.796 & 59.596 & 61.409 & 2.93 & 19800\\
+$10^{\dagger}$ & 3.386 & 59.405 & 62.810 & 5.39 & 19500\\
+$20$ & 6.732 & 57.145 & 63.868 & 10.54 & 18900\\
+\bottomrule
+\end{tabular}
+\par\vspace{2pt}\footnotesize
+Rows for $B_{\mathrm{warm}}\in\{1,5,20\}$ report medians over 10 measured sensitivity rounds. $B_{\mathrm{warm}}=10^{\dagger}$ uses the seed-$1$ main-experiment measurement. Total is init plus loop time.
+\end{table}

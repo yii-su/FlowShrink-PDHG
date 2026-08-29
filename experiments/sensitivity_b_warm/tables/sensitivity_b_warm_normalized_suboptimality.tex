@@ -1,0 +1,17 @@
+\begin{table}[t]
+\centering
+\caption{Normalized suboptimality under different warm-start batch counts, seed $1$.}
+\label{tab:bwarm-normalized-suboptimality}
+\begin{tabular}{cccc ccc}
+\toprule
+\multicolumn{4}{c}{problem size} & \multicolumn{3}{c}{normalized suboptimality}\\
+\cmidrule(lr){1-4} \cmidrule(lr){5-7}
+$n$ & $k$ & $K$ & $mn$ & $B_{\mathrm{warm}}=1$ & $B_{\mathrm{warm}}=5$ & $B_{\mathrm{warm}}=20$\\
+\midrule
+200 & 10 & 200 & $4.0\times 10^{5}$ & $4.72\times10^{-5}$ & $1.33\times10^{-5}$ & $2.27\times10^{-5}$\\
+500 & 20 & 500 & $5.0\times 10^{6}$ & $7.67\times10^{-6}$ & $2.01\times10^{-5}$ & $9.77\times10^{-6}$\\
+\bottomrule
+\end{tabular}
+\par\vspace{2pt}\footnotesize
+Each value is $|f_{\mathrm{PDHG}}-f_{\mathrm{Gurobi}}|/f_{\mathrm{Gurobi}}$ using the median PDHG objective over 10 measured rounds. Gurobi reference values are available for the small and medium cases.
+\end{table}

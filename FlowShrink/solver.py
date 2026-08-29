@@ -1,4 +1,3 @@
-import cvxpy as cp
 import numpy as np
 from scipy import sparse
 import gurobipy as gp
@@ -7,6 +6,18 @@ import os
 import sys
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from FlowShrink.decorators import cpu_timer
+
+
+def _import_cvxpy():
+    try:
+        import cvxpy as cp
+    except ModuleNotFoundError as exc:
+        raise ModuleNotFoundError(
+            "cvxpy is required only for CVXPY solver paths. "
+            "Install cvxpy or use a Gurobi solver entry point."
+        ) from exc
+    return cp
+
 
 @cpu_timer
 def solve_mcnf_cvxpy(A, c, commodities, capacity=None, solver='SCS',W=None):
@@ -23,6 +34,7 @@ def solve_mcnf_cvxpy(A, c, commodities, capacity=None, solver='SCS',W=None):
     返回:
         dict: 包含目标值、流量等求解结果
     """
+    cp = _import_cvxpy()
     N, M = A.shape
     K = len(commodities)
     weight=[W[k][k] for k in range(K)]
@@ -118,6 +130,7 @@ def solve_mcnf_cvxpy_cost(A, p, commodities, capacity=None, solver='SCS', W=None
             'solve_time': solve_time (if provided by solver, else None)
         }
     """
+    cp = _import_cvxpy()
     # ---- basic checks & shapes ----
     # convert A to scipy sparse
     A = sparse.csr_matrix(A)
