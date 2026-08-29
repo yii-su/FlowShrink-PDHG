@@ -56,6 +56,16 @@ def parse_bool(value):
     )
 
 
+def parse_positive_int(value):
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("batches must be a positive integer") from exc
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("batches must be a positive integer")
+    return parsed
+
+
 def parse_args():
     parser = argparse.ArgumentParser(
         description="Run PDHG for the MCNF instance.",
@@ -118,6 +128,12 @@ def parse_args():
         action="store_false",
         help="disable warm start",
     )
+    parser.add_argument(
+        "--batches",
+        type=parse_positive_int,
+        default=10,
+        help="number of demand batches used by MWU warm start routing",
+    )
     residual_group = parser.add_mutually_exclusive_group()
     residual_group.add_argument(
         "--abs-res",
@@ -173,9 +189,11 @@ def main():
     print(
         f"{dataset_desc}, scale={args.scale}, "
         f"dtype={args.dtype}, device={args.device}, warm_start={args.warm_start}, "
-        f"residual_mode={args.residual_mode}"
+        f"warm_start_batches={args.batches}, residual_mode={args.residual_mode}"
     )
-    x0, X0, Y0 = model.make_initials(warm_start=args.warm_start)
+    x0, X0, Y0 = model.make_initials(
+        warm_start=args.warm_start, warm_start_batches=args.batches
+    )
     model.pdhg_step_fn = torch.compile(model.pdhg_step_fn, dynamic=True)
     x_pdhg, X_pdhg, Y = model.pdhg_solve(
         x0, X0, Y0, residual_mode=args.residual_mode

@@ -645,7 +645,7 @@ class MCNFPDHGWARMSTART:
 
         return U_out.reshape(self.M * self.K)
 
-    def make_initials(self, warm_start=True):
+    def make_initials(self, warm_start=True, warm_start_batches=10):
         # 0. 基础全零初始化 (以防 W_adj 未准备好)
         if self.W_adj is None and warm_start:
             print("Warning: W_adj is None, falling back to cold start.")
@@ -654,7 +654,7 @@ class MCNFPDHGWARMSTART:
         # 1. 根据模式分发
         if warm_start:
             # return self._generate_warm_start()
-            return self._generate_mwu_warm_start()
+            return self._generate_mwu_warm_start(batches=warm_start_batches)
         else:
             return self._generate_cold_start()
 
