@@ -1,0 +1,17 @@
+\begin{table*}[htb]
+\centering
+\caption{Real-world SNDlib runtime and iteration comparison (seed=$3$).}
+\label{tab:real-world-speedup-loop-seed3}
+\begin{tabular}{lrrr cccccc cc ccc}
+\toprule
+\multicolumn{4}{c}{problem sizes} & \multicolumn{6}{c}{timing (s)} & 
+\multicolumn{2}{c}{speedups} & \multicolumn{3}{c}{iterations} \\
+\cmidrule(lr){1-4} \cmidrule(lr){5-10} \cmidrule(lr){11-12} \cmidrule(lr){13-15}
+instance & $|V|$ & $|E|$ & $K$ & init & loop & total & ratio(\%) & cold & MPAX & vs cold & vs MPAX & warm & cold & saved(\%) \\
+\midrule
+sndlib-abilene & 12 & 30 & 12 & 0.051 & 5.090 & 5.14 & 0.99 & 5.19 & 3.85 & 1.009 & 0.748 & 4800 & 4800 & 0.00 \\
+sndlib-germany50 & 50 & 176 & 50 & 0.067 & 3.315 & 3.38 & 1.98 & 3.64 & 4.51 & 1.077 & 1.337 & 2500 & 2400 & -4.17 \\
+sndlib-newyork & 16 & 98 & 16 & 0.053 & 1.411 & 1.46 & 3.62 & 2.26 & 4.21 & 1.546 & 2.875 & 400 & 1100 & 63.64 \\
+\bottomrule
+\end{tabular}
+\end{table*}
