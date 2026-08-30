@@ -1,12 +1,11 @@
 import sys
 import site
 import os
-import jax
 import numpy as np
 import scipy.sparse as sp
-from mpax import create_qp, raPDHG
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from FlowShrink import utils
+from FlowShrink import sndlib_topology
 
 class MPAXSolver:
     def __init__(self, dtype=np.float64):
@@ -59,6 +58,40 @@ class MPAXSolver:
         del commodities
 
         return self.A_inc, self.c, self.d, self.f_list, self.p, self.W
+
+    def create_data_from_sndlib(
+        self,
+        path,
+        num_commodities=None,
+        seed=1,
+        scale=300.0,
+        max_demand=10.0,
+        capacity_factor_min=1.0,
+        capacity_factor_max=5.0,
+        capacity_strategy="uniform",
+    ):
+        """Create an MCNF instance from an SNDlib native topology file."""
+        instance = sndlib_topology.create_sndlib_mcnf_instance(
+            path=path,
+            num_commodities=num_commodities,
+            seed=seed,
+            max_demand=max_demand,
+            capacity_factor_min=capacity_factor_min,
+            capacity_factor_max=capacity_factor_max,
+            capacity_strategy=capacity_strategy,
+        )
+        return self.create_data_from_arrays(
+            adjacency=instance["adjacency"],
+            edge_src=instance["edge_src"],
+            edge_dst=instance["edge_dst"],
+            edge_cost=instance["edge_cost"],
+            edge_capacity=instance["edge_capacity"],
+            commodity_src=instance["commodity_src"],
+            commodity_dst=instance["commodity_dst"],
+            commodity_demand=instance["commodity_demand"],
+            commodity_weight=instance["commodity_weight"],
+            scale=scale,
+        )
 
     def create_data_from_arrays(
         self,
@@ -211,6 +244,9 @@ class MPAXSolver:
             )
     
     def solve_mcnf_with_mpax(self,A_inc, c_cap, d, f_list, p, W_vec):
+        import jax
+        from mpax import create_qp, raPDHG
+
         jax.config.update("jax_enable_x64", True)
         """
         使用 MPAX 求解多商品网络流 QP 问题

@@ -6,6 +6,7 @@ Examples:
         --dtype float64 --device cuda:0 --warm_start true
     python PDHG/main.py --N 1000 --k 20 --K 500 --device cuda:0 --no-warm-start
     python PDHG/main.py --data data/siouxfalls_mcnf.npz --device cuda:0 --rel-res
+    python PDHG/main.py --sndlib data/sndlib-abilene.txt --seed 1 --batches 10
 """
 
 import argparse
@@ -82,11 +83,24 @@ def parse_args():
     )
     parser.add_argument("--seed", type=int, default=1, help="random seed")
     parser.add_argument("--scale", type=float, default=300.0, help="weight scale")
-    parser.add_argument(
+    data_group = parser.add_mutually_exclusive_group()
+    data_group.add_argument(
         "--data",
         type=str,
         default=None,
         help="converted .npz MCNF dataset; skips synthetic graph generation",
+    )
+    data_group.add_argument(
+        "--sndlib",
+        type=str,
+        default=None,
+        help="SNDlib native topology file; generates costs, capacities, OD, and demand",
+    )
+    parser.add_argument(
+        "--sndlib-commodities",
+        type=int,
+        default=None,
+        help="number of generated SNDlib commodities; omit to use all reachable OD pairs",
     )
     parser.add_argument(
         "--max-commodities",
@@ -166,7 +180,7 @@ def main():
     args = parse_args()
 
     model = MCNFPDHGWARMSTART(args.dtype, device=args.device)
-    if args.data is None:
+    if args.data is None and args.sndlib is None:
         _, num_edges = model.create_data(
             args.N, args.k, args.K, seed=args.seed, scale=args.scale
         )
@@ -174,7 +188,7 @@ def main():
             f"vertices={args.N}, neighbors={args.k}, arcs(edges)={num_edges}, "
             f"commodities={args.K}, seed={args.seed}"
         )
-    else:
+    elif args.data is not None:
         _, num_edges = model.create_data_from_npz(
             args.data,
             scale=args.scale,
@@ -184,6 +198,17 @@ def main():
         dataset_desc = (
             f"dataset={args.data}, vertices={model.N}, arcs(edges)={num_edges}, "
             f"commodities={model.K}, demand_scale={args.demand_scale}"
+        )
+    else:
+        _, num_edges = model.create_data_from_sndlib(
+            args.sndlib,
+            num_commodities=args.sndlib_commodities,
+            seed=args.seed,
+            scale=args.scale,
+        )
+        dataset_desc = (
+            f"sndlib={args.sndlib}, vertices={model.N}, arcs(edges)={num_edges}, "
+            f"commodities={model.K}, seed={args.seed}"
         )
 
     print(

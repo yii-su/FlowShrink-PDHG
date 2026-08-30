@@ -7,6 +7,7 @@ import numpy as np
 import time
 
 import FlowShrink.utils as utils
+import FlowShrink.sndlib_topology as sndlib_topology
 import FlowShrink.shortest_paths_gpu as ws
 torch._dynamo.config.suppress_errors = True  # type: ignore # 避免一些无关警告
 
@@ -89,6 +90,45 @@ class MCNFPDHGWARMSTART:
         self.f_mat = torch.stack(f_list, dim=1).to(self.device)
 
         return self.N, self.M
+
+    def create_data_from_sndlib(
+        self,
+        path,
+        num_commodities=None,
+        seed=1,
+        scale=300.0,
+        max_demand=10.0,
+        capacity_factor_min=1.0,
+        capacity_factor_max=5.0,
+        capacity_strategy="uniform",
+    ):
+        """Create an MCNF instance from an SNDlib native topology file.
+
+        Only the SNDlib node and link topology is used. Costs, capacities,
+        demands, OD pairs, and commodity weights follow the unified synthetic
+        generation protocol implemented in FlowShrink.sndlib_topology.
+        """
+        instance = sndlib_topology.create_sndlib_mcnf_instance(
+            path=path,
+            num_commodities=num_commodities,
+            seed=seed,
+            max_demand=max_demand,
+            capacity_factor_min=capacity_factor_min,
+            capacity_factor_max=capacity_factor_max,
+            capacity_strategy=capacity_strategy,
+        )
+        return self.create_data_from_arrays(
+            adjacency=instance["adjacency"],
+            edge_src=instance["edge_src"],
+            edge_dst=instance["edge_dst"],
+            edge_cost=instance["edge_cost"],
+            edge_capacity=instance["edge_capacity"],
+            commodity_src=instance["commodity_src"],
+            commodity_dst=instance["commodity_dst"],
+            commodity_demand=instance["commodity_demand"],
+            commodity_weight=instance["commodity_weight"],
+            scale=scale,
+        )
 
     def create_data_from_arrays(
         self,
@@ -383,7 +423,7 @@ class MCNFPDHGWARMSTART:
         tol=1e-2,
         verbose=True,
         overrelax_rho=1.0,
-        check_interval=300,
+        check_interval=100,
         residual_mode="rel",
     ):
         if residual_mode not in {"abs", "rel"}:
