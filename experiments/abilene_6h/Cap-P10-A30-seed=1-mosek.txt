@@ -1,0 +1,16 @@
+======================================================================
+BEGIN MOSEK ROUND 1/1 | scenario=Cap-P10-A30 | seed=1 | 2026-12-07T16:49:42+08:00
+CONFIG start=20040301-0000 factor=capacity_p0.1_a0.3 solver=mosek device=cpu
+CONFIG problem=/home/qidong/flowshrink/FlowShrink-PDHG/experiments/abilene_6h/instances/20040301-0000/capacity_p0.1_a0.3-seed=1.npz sha256=c71951e39577a5a860536c4736a795230c021d43135778ccdbee58edb61d638c
+CONFIG defaults: check_tol=1e-5 (other solver options use CLI defaults)
+COMMAND: python TV-PDHG/mosek_main.py --problem /home/qidong/flowshrink/FlowShrink-PDHG/experiments/abilene_6h/instances/20040301-0000/capacity_p0.1_a0.3-seed=1.npz --solver mosek --device cpu
+----------------------------------------------------------------------
+Problem=/home/qidong/flowshrink/FlowShrink-PDHG/experiments/abilene_6h/instances/20040301-0000/capacity_p0.1_a0.3-seed=1.npz protocol=abilene_6h_tv_mcnf_v1 N=12 M=30 Q=9490 H=76 seed=1
+MOSEK: objective=43814.2555 balance_max=7.495e-09 capacity_violation_max=0.000e+00 delivery_identity_max=7.613e-09 bounds_violation_max=0.000e+00
+MOSEK status=solsta.optimal solver_time_s=3.709 wall_time_s=8.285
+MOSEK check: PASS (tolerance=1e-05)
+end_to_end_time_s=10.463
+RUN_TOTAL_TIME_SEC: 8.606905
+RUN_EXIT_STATUS: 0
+END MOSEK ROUND 1/1 | scenario=Cap-P10-A30 | seed=1 | status=0 | 2026-12-07T16:49:51+08:00
+======================================================================

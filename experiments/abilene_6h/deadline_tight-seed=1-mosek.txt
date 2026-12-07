@@ -1,0 +1,16 @@
+======================================================================
+BEGIN MOSEK ROUND 1/1 | scenario=deadline_tight | seed=1 | 2026-12-07T16:54:00+08:00
+CONFIG start=20040301-0000 factor=deadline_tight solver=mosek device=cpu
+CONFIG problem=/home/qidong/flowshrink/FlowShrink-PDHG/experiments/abilene_6h/instances/20040301-0000/deadline_tight-seed=1.npz sha256=784fb6853b4d7a8df371959f8d2f5547fe3cd211bdb05f632d43a66dd284918d
+CONFIG defaults: check_tol=1e-5 (other solver options use CLI defaults)
+COMMAND: python TV-PDHG/mosek_main.py --problem /home/qidong/flowshrink/FlowShrink-PDHG/experiments/abilene_6h/instances/20040301-0000/deadline_tight-seed=1.npz --solver mosek --device cpu
+----------------------------------------------------------------------
+Problem=/home/qidong/flowshrink/FlowShrink-PDHG/experiments/abilene_6h/instances/20040301-0000/deadline_tight-seed=1.npz protocol=abilene_6h_tv_mcnf_v1 N=12 M=30 Q=9490 H=74 seed=1
+MOSEK: objective=202390.4191 balance_max=1.113e-09 capacity_violation_max=0.000e+00 delivery_identity_max=1.113e-09 bounds_violation_max=0.000e+00
+MOSEK status=solsta.optimal solver_time_s=1.176 wall_time_s=9.321
+MOSEK check: PASS (tolerance=1e-05)
+end_to_end_time_s=10.770
+RUN_TOTAL_TIME_SEC: 10.929619
+RUN_EXIT_STATUS: 0
+END MOSEK ROUND 1/1 | scenario=deadline_tight | seed=1 | status=0 | 2026-12-07T16:54:11+08:00
+======================================================================

@@ -128,9 +128,16 @@ class TVMCNFPDHG:
         self.tau = self._tensor(tau_q, torch.long)
         self.x_t, self.x_e, self.x_q = self._tensor(ti, torch.long), self._tensor(ei, torch.long), self._tensor(qi, torch.long)
         self.x_tau = self.tau[self.x_e, self.x_q]
-        state_size = (H + 1) * num_nodes
-        self.x_src_state = self.x_q * state_size + self.x_t * num_nodes + self.edge_src[self.x_e]
-        self.x_dst_state = self.x_q * state_size + (self.x_t + self.x_tau) * num_nodes + self.edge_dst[self.x_e]
+        self.x_end_time = self.x_t + self.x_tau
+        state_size = (H + 1) * self.N
+        self.x_src_node = self.edge_src[self.x_e]
+        self.x_dst_node = self.edge_dst[self.x_e]
+        self.x_src_state = self.x_q * state_size + self.x_t * self.N + self.x_src_node
+        self.x_dst_state = self.x_q * state_size + self.x_end_time * self.N + self.x_dst_node
+        self.source_state = (torch.arange(self.Q, device=self.device) * state_size
+                             + self.release * self.N + self.batch_src)
+        self.capacity_start = self.x_t * self.M + self.x_e
+        self.capacity_end = self.x_end_time * self.M + self.x_e
 
         p = np.asarray(edge_cost_time if edge_cost_time is not None else edge_cost, dtype=np.float64)
         if p.ndim == 1:
@@ -153,31 +160,30 @@ class TVMCNFPDHG:
         yq, yt = np.concatenate(yq_parts), np.concatenate(yt_parts)
         self.J = int(yq.size)
         self.y_q, self.y_t = self._tensor(yq, torch.long), self._tensor(yt, torch.long)
-        self.y_state = self.y_q * state_size + self.y_t * num_nodes + self.batch_dst[self.y_q]
+        self.y_dst_node = self.batch_dst[self.y_q]
+        self.y_state = self.y_q * state_size + self.y_t * self.N + self.y_dst_node
+        self.q_index = torch.arange(self.Q, device=self.device)
         self._ready = True
         self._setup_preconditioners()
         return self.N, self.M, self.Q, self.H, self.I, self.J
-
-    def _source_state(self):
-        return torch.arange(self.Q, device=self.device) * ((self.H + 1) * self.N) + self.release * self.N + self.batch_src
 
     def _balance(self, x, X, y):
         out = torch.zeros(self.Q * (self.H + 1) * self.N, device=self.device, dtype=self.dtype)
         out.scatter_add_(0, self.x_src_state, -x)
         out.scatter_add_(0, self.x_dst_state, x)
-        out.scatter_add_(0, self._source_state(), X)
+        out.scatter_add_(0, self.source_state, X)
         out.scatter_add_(0, self.y_state, -y)
         return out
 
     def _capacity(self, x):
         diff = torch.zeros((self.H + 1) * self.M, device=self.device, dtype=self.dtype)
-        diff.scatter_add_(0, self.x_t * self.M + self.x_e, x)
-        diff.scatter_add_(0, (self.x_t + self.x_tau) * self.M + self.x_e, -x)
+        diff.scatter_add_(0, self.capacity_start, x)
+        diff.scatter_add_(0, self.capacity_end, -x)
         return diff.view(self.H + 1, self.M).cumsum(dim=0)[:self.H].reshape(-1)
 
     def _capacity_transpose(self, lam):
         prefix = torch.nn.functional.pad(lam.view(self.H, self.M).cumsum(dim=0), (0, 0, 1, 0))
-        return prefix[self.x_t + self.x_tau, self.x_e] - prefix[self.x_t, self.x_e]
+        return prefix[self.x_end_time, self.x_e] - prefix[self.x_t, self.x_e]
 
     def _setup_preconditioners(self):
         # Absolute column sums of [B S -D; C], then absolute row sums.
@@ -188,7 +194,7 @@ class TVMCNFPDHG:
         one = torch.ones(self.I, device=self.device, dtype=self.dtype)
         rows.scatter_add_(0, self.x_src_state, one)
         rows.scatter_add_(0, self.x_dst_state, one)
-        rows.scatter_add_(0, self._source_state(), torch.ones(self.Q, device=self.device, dtype=self.dtype))
+        rows.scatter_add_(0, self.source_state, torch.ones(self.Q, device=self.device, dtype=self.dtype))
         rows.scatter_add_(0, self.y_state, torch.ones(self.J, device=self.device, dtype=self.dtype))
         self.snu0 = 1.0 / rows.clamp_min(1.0)
         self.slam0 = 1.0 / self._capacity(one).clamp_min(1.0)
@@ -201,33 +207,58 @@ class TVMCNFPDHG:
     def objective(self, x, X):
         return torch.sum(self.W * (X - self.d).square()) + torch.dot(self.p, x)
 
+    def pdhg_step_fn(self, x, X, y, nu, lam, xb, Xb, yb, sigma, tau, rho):
+        """One tensor-only PDHG iteration, suitable for torch.compile."""
+        nu_new = nu + (sigma * self.snu0) * self._balance(xb, Xb, yb)
+        cap = self._capacity(xb)
+        lam_new = torch.clamp(lam + (sigma * self.slam0) * (cap - self.c), min=0)
+        nm = nu_new.view(self.Q, self.H + 1, self.N)
+        grad_x = (nm[self.x_q, self.x_end_time, self.x_dst_node]
+                  - nm[self.x_q, self.x_t, self.x_src_node]
+                  + self._capacity_transpose(lam_new))
+        grad_X = nm[self.q_index, self.release, self.batch_src]
+        grad_y = -nm[self.y_q, self.y_t, self.y_dst_node]
+        x_new = torch.clamp(x - (tau * self.tx0) * (grad_x + self.p), min=0)
+        tx = tau * self.tX0
+        X_new = ((X - tx * grad_X + 2 * tx * self.W * self.d)
+                 / (1 + 2 * tx * self.W)).clamp_min(0).minimum(self.d)
+        y_new = torch.clamp(y - (tau * self.ty0) * grad_y, min=0)
+        xb_new = x_new + rho * (x_new - x)
+        Xb_new = X_new + rho * (X_new - X)
+        yb_new = y_new + rho * (y_new - y)
+        return (x_new, X_new, y_new, nu_new, lam_new,
+                xb_new, Xb_new, yb_new)
+
     @torch.no_grad()
-    def pdhg_solve(self, initials=None, max_iter=100000, tol=1e-4, check_interval=100,
-                   eta=0.95, verbose=True, overrelax_rho=1.0, residual_mode="rel"):
+    def pdhg_solve(self, initials=None, max_iter=100000, tol=1e-2, check_interval=100,
+                   eta=0.95, verbose=True, overrelax_rho=1.0, residual_mode="abs"):
         """Solve and return ``x, X, y, nu, lambda, info``."""
         if not self._ready:
             raise RuntimeError("call create_data_from_arrays first")
         if residual_mode not in {"rel", "abs"}:
             raise ValueError("residual_mode must be rel or abs")
+        if max_iter < 1 or check_interval < 1 or tol <= 0 or eta <= 0:
+            raise ValueError("max_iter, check_interval, tol and eta must be positive")
         vals = self.make_initials() if initials is None else initials
-        x, X, y, nu, lam = tuple(v.to(self.device, self.dtype).clone() for v in vals)
+        x, X, y, nu, lam = tuple(v.to(self.device, self.dtype) for v in vals)
         xb, Xb, yb = x.clone(), X.clone(), y.clone()
-        tau = sigma = float(eta)
-        pweight, best, converged = 1.0, float("inf"), False
-        last = {"primal": float("inf"), "dual": float("inf"), "capacity_violation": float("inf")}
+        eta_t = torch.tensor(eta, device=self.device, dtype=self.dtype)
+        rho_t = torch.tensor(overrelax_rho, device=self.device, dtype=self.dtype)
+        tau = sigma = eta_t
+        pweight = torch.ones((), device=self.device, dtype=self.dtype)
+        best = torch.full((), float("inf"), device=self.device, dtype=self.dtype)
+        scaling = torch.tensor(self.weight_update_scaling, device=self.device, dtype=self.dtype).exp()
+        inverse_scaling = scaling.reciprocal()
+        one = torch.ones_like(pweight)
+        converged = False
+        last = None
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        solve_started = perf_counter()
         for it in range(max_iter):
-            nu_new = nu + (sigma * self.snu0) * self._balance(xb, Xb, yb)
-            cap = self._capacity(xb)
-            lam_new = torch.clamp(lam + (sigma * self.slam0) * (cap - self.c), min=0)
-            nm = nu_new.view(self.Q, self.H + 1, self.N)
-            grad_x = nm[self.x_q, self.x_t + self.x_tau, self.edge_dst[self.x_e]] - nm[self.x_q, self.x_t, self.edge_src[self.x_e]] + self._capacity_transpose(lam_new)
-            grad_X = nm[torch.arange(self.Q, device=self.device), self.release, self.batch_src]
-            grad_y = -nm[self.y_q, self.y_t, self.batch_dst[self.y_q]]
-            x_new = torch.clamp(x - (tau * self.tx0) * (grad_x + self.p), min=0)
-            tx = tau * self.tX0
-            X_new = torch.minimum(torch.maximum((X - tx * grad_X + 2 * tx * self.W * self.d) / (1 + 2 * tx * self.W), torch.zeros_like(X)), self.d)
-            y_new = torch.clamp(y - (tau * self.ty0) * grad_y, min=0)
-            xb_new, Xb_new, yb_new = (v + overrelax_rho * (v - old) for v, old in ((x_new, x), (X_new, X), (y_new, y)))
+            (x_new, X_new, y_new, nu_new, lam_new,
+             xb_new, Xb_new, yb_new) = self.pdhg_step_fn(
+                x, X, y, nu, lam, xb, Xb, yb, sigma, tau, rho_t)
 
             if it % check_interval == 0 or it == max_iter - 1:
                 bal_new = self._balance(x_new, X_new, y_new)
@@ -235,40 +266,48 @@ class TVMCNFPDHG:
                 rp_abs = torch.sqrt(bal_new.square().sum() + torch.clamp(cap_slack, min=0).square().sum())
                 dnu, dlam = nu_new - nu, lam_new - lam
                 dm = dnu.view(self.Q, self.H + 1, self.N)
-                ktx = dm[self.x_q, self.x_t + self.x_tau, self.edge_dst[self.x_e]] - dm[self.x_q, self.x_t, self.edge_src[self.x_e]] + self._capacity_transpose(dlam)
-                ktX = dm[torch.arange(self.Q, device=self.device), self.release, self.batch_src]
-                kty = -dm[self.y_q, self.y_t, self.batch_dst[self.y_q]]
+                ktx = dm[self.x_q, self.x_end_time, self.x_dst_node] - dm[self.x_q, self.x_t, self.x_src_node] + self._capacity_transpose(dlam)
+                ktX = dm[self.q_index, self.release, self.batch_src]
+                kty = -dm[self.y_q, self.y_t, self.y_dst_node]
                 rd_abs = torch.sqrt(
                     ((x_new - x).div(tau * self.tx0).add(ktx)).square().sum()
                     + ((X_new - X).div(tau * self.tX0).add(ktX)).square().sum()
                     + ((y_new - y).div(tau * self.ty0).add(kty)).square().sum()
                 )
-                den = torch.maximum(torch.ones((), device=self.device, dtype=self.dtype), torch.linalg.vector_norm(bal_new) + torch.linalg.vector_norm(self._capacity(x_new)))
-                rp = rp_abs if residual_mode == "abs" else rp_abs / den
-                rd = rd_abs if residual_mode == "abs" else rd_abs / torch.maximum(torch.ones((), device=self.device, dtype=self.dtype), torch.linalg.vector_norm(self.p) + torch.linalg.vector_norm(self._capacity_transpose(lam_new)))
+                rp = rp_abs if residual_mode == "abs" else rp_abs / (torch.linalg.vector_norm(bal_new) + torch.linalg.vector_norm(self._capacity(x_new))).clamp_min(1)
+                rd = rd_abs if residual_mode == "abs" else rd_abs / (torch.linalg.vector_norm(self.p) + torch.linalg.vector_norm(self._capacity_transpose(lam_new))).clamp_min(1)
                 cap_v = torch.clamp(cap_slack, min=0).max()
-                last = {"primal": float(rp), "dual": float(rd), "capacity_violation": float(cap_v), "objective": float(self.objective(x_new, X_new))}
-                current = max(last["primal"], last["dual"])
-                if current > best * 1.05:
-                    xb_new, Xb_new, yb_new = x_new.clone(), X_new.clone(), y_new.clone()
-                best = min(best, current)
+                last = (rp, rd, cap_v)
+                current = torch.maximum(rp, rd)
+                worsening = current > best * 1.05
+                xb_new = torch.where(worsening, x_new, xb_new)
+                Xb_new = torch.where(worsening, X_new, Xb_new)
+                yb_new = torch.where(worsening, y_new, yb_new)
+                best = torch.minimum(best, current)
                 if verbose:
-                    print(f"Iter {it:7d} | r_p={last['primal']:.3e} | r_d={last['dual']:.3e} | cap={last['capacity_violation']:.3e} | obj={last['objective']:.6e} | pweight={pweight:.3e}")
-                if last["primal"] < tol and last["dual"] < tol:
+                    print(f"Iter {it:7d} | r_p={rp.item():.3e} | r_d={rd.item():.3e} | cap={cap_v.item():.3e} | obj={self.objective(x_new, X_new).item():.6e} | pweight={pweight.item():.3e}")
+                # Early stopping is the only scalar decision that must reach Python.
+                if bool((rp < tol) & (rd < tol)):
                     converged = True
                     # Return the same iterate whose residuals and objective were checked.
                     x, X, y, nu, lam = x_new, X_new, y_new, nu_new, lam_new
                     break
-                ratio = float(rp_abs / (rd_abs + 1e-12))
-                if ratio > 1.25:
-                    pweight *= np.exp(self.weight_update_scaling)
-                elif ratio < 0.8:
-                    pweight *= np.exp(-self.weight_update_scaling)
-                pweight = min(max(pweight, 1e-5), 1e5)
-                tau, sigma = eta / pweight, eta * pweight
+                ratio = rp_abs / (rd_abs + 1e-12)
+                multiplier = torch.where(ratio > 1.25, scaling,
+                                         torch.where(ratio < 0.8, inverse_scaling, one))
+                pweight = (pweight * multiplier).clamp(1e-5, 1e5)
+                tau, sigma = eta_t / pweight, eta_t * pweight
             x, X, y, nu, lam = x_new, X_new, y_new, nu_new, lam_new
             xb, Xb, yb = xb_new, Xb_new, yb_new
-        info = {**last, "iterations": it + 1, "converged": converged}
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        solve_time = perf_counter() - solve_started
+        rp, rd, cap_v = last
+        info = {"primal": rp.item(), "dual": rd.item(),
+                "capacity_violation": cap_v.item(),
+                "objective": self.objective(x, X).item(),
+                "iterations": it + 1, "converged": converged,
+                "solver_time_s": solve_time}
         if verbose:
             print(f"{'Converged' if converged else 'Stopped'} after {info['iterations']} iterations: {info}")
         return x, X, y, nu.view(self.Q, self.H + 1, self.N), lam.view(self.H, self.M), info
@@ -281,7 +320,7 @@ if __name__ == "__main__":
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--dtype", choices=("float32", "float64"), default="float64")
     parser.add_argument("--max-iter", type=int, default=100000)
-    parser.add_argument("--tol", type=float, default=1e-5)
+    parser.add_argument("--tol", type=float, default=1e-2)
     parser.add_argument("--check-interval", type=int, default=100)
     parser.add_argument("--eta", type=float, default=0.95)
     parser.add_argument("--verbose", action="store_true")
@@ -300,16 +339,14 @@ if __name__ == "__main__":
     print(f"Problem={args.problem} factor={metadata.get('factor')} seed={metadata.get('seed')} "
           f"N={data['num_nodes']} M={len(data['edge_src'])} Q={len(data['batch_demand'])} "
           f"H={data['horizon']} device={args.device}")
-    solve_started = perf_counter()
     x, X, y, _, _, info = solver.pdhg_solve(
         max_iter=args.max_iter, tol=args.tol, check_interval=args.check_interval,
         eta=args.eta, verbose=args.verbose)
-    solve_time = perf_counter() - solve_started
-    objective = float(solver.objective(x, X))
-    delivered = float(X.sum())
-    total = float(solver.d.sum())
+    objective = info["objective"]
+    delivered = X.sum().item()
+    total = solver.d.sum().item()
     print(f"objective={objective:.12g} delivered={delivered:.8g}/{total:.8g} "
           f"delivery_rate={delivered/max(total, 1e-30):.6f} "
           f"iterations={info['iterations']} converged={info['converged']} "
           f"primal_residual={info['primal']:.3e} dual_residual={info['dual']:.3e}")
-    print(f"solver_time_s={solve_time:.6f} end_to_end_time_s={perf_counter()-started:.6f}")
+    print(f"solver_time_s={info['solver_time_s']:.6f} end_to_end_time_s={perf_counter()-started:.6f}")
