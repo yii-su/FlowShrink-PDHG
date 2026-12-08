@@ -52,6 +52,8 @@ python TV-PDHG/rapdhg_cold_start_tv.py --problem instances/abilene_6h_joint_s1.n
 
 在scripts目录下创建运行脚本，满足如下要求：
 - 运行设备：指定cuda:0运行PDHG，CPU运行mosek。
+- 运行conda环境：pdpd
+- 13+2个场景组合
 - mosek参考解运行1轮
 - PDHG解运行1轮warm-up（不记录数据）+10轮measured（记录数据）
 - 随机种子seed选择3个：{1,2,3}
@@ -59,3 +61,16 @@ python TV-PDHG/rapdhg_cold_start_tv.py --problem instances/abilene_6h_joint_s1.n
 - 原始实验运行输出log存放到experiments/abilene_6h下。文件命名方式：场景-种子-求解器.txt
     - 例：Cost-P10-A10-seed=2-pdhg_cold_start.txt；Cap-P50-A30-seed=1-mosek.txt
     - 记录完整，后续计划实现pdhg_warm_start求解器，但本次实验暂不涉及
+
+## MPAX求解器快速验证实验运行方法
+
+在scripts目录下创建MPAX求解器快速验证脚本，满足如下要求：
+- 脚本名称：run_abilene_6h_mpax_fastcheck.sh
+- 运行设备：cuda:0，沙箱中需要提权运行，否则GPU不可见
+- 运行conda环境：mpax_env
+- 13+2个场景组合只运行1轮
+- 随机种子seed选择3个：{1,2,3}
+- 开启MPAX的jit功能，以获得最佳性能；MPAX求解器的收敛判断条件为：绝对残差满足要求 or 相对残差满足要求。此处设置绝对残差tol=1e-2，相对残差tol=1e-4。在较大的实例中，往往相对残差先达标判断收敛，如果把相对残差tol设置得很小，追求绝对残差达标，可能导致残差反复震荡，MPAX无法在预期时间内（通常120s）收敛。其他参数采用默认值
+- 原始实验运行输出log存放到experiments/abilene_6h下。文件命名方式：场景-种子-求解器-fastcheck.txt
+    - 例：Static-Ref-seed=3-mpax-fastcheck.txt
+    - 输出说明本轮运行的参数信息

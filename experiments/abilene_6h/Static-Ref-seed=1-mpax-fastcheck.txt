@@ -1,0 +1,20 @@
+======================================================================
+BEGIN MPAX FASTCHECK ROUND 1/1 | scenario=Static-Ref | seed=1 | 2026-12-08T14:53:10+08:00
+CONFIG start=20040301-0000 factor=static solver=mpax environment=mpax_env
+CONFIG problem=/home/qidong/flowshrink/FlowShrink-PDHG/experiments/abilene_6h/instances/20040301-0000/static-seed=1.npz sha256=7645109231766bb87fe850ba1656f82016d1b7be003df80ef229a93ffb87e8b8
+CONFIG device=cuda:0 JAX_backend=gpu JAX_device=gpu:0 CUDA_VISIBLE_DEVICES=0 jit=true eps_abs=1e-2 eps_rel=1e-5 check_tol=1e-2
+CONFIG solver defaults: iteration_limit=2147483647; no separate warm-up; one solve per scenario and seed
+COMMAND: python TV-MPAX/main.py --problem /home/qidong/flowshrink/FlowShrink-PDHG/experiments/abilene_6h/instances/20040301-0000/static-seed=1.npz --device gpu --eps-abs 1e-2 --eps-rel 1e-5
+----------------------------------------------------------------------
+JAX backend=gpu devices=[CudaDevice(id=0)]
+Problem=/home/qidong/flowshrink/FlowShrink-PDHG/experiments/abilene_6h/instances/20040301-0000/static-seed=1.npz protocol=abilene_6h_tv_mcnf_v1 N=12 M=30 Q=9490 H=76 seed=1
+MPAX QP: variables=1,489,930 x=1,423,500 X=9,490 y=56,940 balance_rows=683,280 capacity_rows=2,280 nnz=4,336,930
+MPAX status=OPTIMAL iterations=6345 solver_time_s=11.866737 primal_residual=1.052e-02 dual_residual=1.909e-03
+objective=43614.6171522 delivered=18108.308/19097.375 delivery_rate=0.948209
+Feasibility: balance_max=1.845e-03 capacity_violation_max=1.029e-02 delivery_identity_max=2.377e-02 bounds_violation_max=0.000e+00
+Correctness check: FAIL (tolerance=0.01)
+end_to_end_time_s=18.075388
+RUN_TOTAL_TIME_SEC: 20.705641
+RUN_EXIT_STATUS: 1
+END MPAX FASTCHECK ROUND 1/1 | scenario=Static-Ref | seed=1 | status=1 | 2026-12-08T14:53:31+08:00
+======================================================================
