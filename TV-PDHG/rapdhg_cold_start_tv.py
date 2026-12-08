@@ -162,23 +162,29 @@ class TVMCNFPDHG:
         self.y_q, self.y_t = self._tensor(yq, torch.long), self._tensor(yt, torch.long)
         self.y_dst_node = self.batch_dst[self.y_q]
         self.y_state = self.y_q * state_size + self.y_t * self.N + self.y_dst_node
-        self.q_index = torch.arange(self.Q, device=self.device)
+        # Reuse the large operator workspaces across PDHG and residual calls.
+        self._balance_buffer = torch.empty(
+            self.Q * (self.H + 1) * self.N, device=self.device, dtype=self.dtype)
+        self._capacity_diff_buffer = torch.empty(
+            (self.H + 1) * self.M, device=self.device, dtype=self.dtype)
         self._ready = True
         self._setup_preconditioners()
         return self.N, self.M, self.Q, self.H, self.I, self.J
 
     def _balance(self, x, X, y):
-        out = torch.zeros(self.Q * (self.H + 1) * self.N, device=self.device, dtype=self.dtype)
-        out.scatter_add_(0, self.x_src_state, -x)
-        out.scatter_add_(0, self.x_dst_state, x)
-        out.scatter_add_(0, self.source_state, X)
-        out.scatter_add_(0, self.y_state, -y)
+        out = self._balance_buffer
+        out.zero_()
+        out.index_add_(0, self.x_src_state, x, alpha=-1)
+        out.index_add_(0, self.x_dst_state, x)
+        out.index_add_(0, self.source_state, X)
+        out.index_add_(0, self.y_state, y, alpha=-1)
         return out
 
     def _capacity(self, x):
-        diff = torch.zeros((self.H + 1) * self.M, device=self.device, dtype=self.dtype)
-        diff.scatter_add_(0, self.capacity_start, x)
-        diff.scatter_add_(0, self.capacity_end, -x)
+        diff = self._capacity_diff_buffer
+        diff.zero_()
+        diff.index_add_(0, self.capacity_start, x)
+        diff.index_add_(0, self.capacity_end, x, alpha=-1)
         return diff.view(self.H + 1, self.M).cumsum(dim=0)[:self.H].reshape(-1)
 
     def _capacity_transpose(self, lam):
@@ -198,6 +204,7 @@ class TVMCNFPDHG:
         rows.scatter_add_(0, self.y_state, torch.ones(self.J, device=self.device, dtype=self.dtype))
         self.snu0 = 1.0 / rows.clamp_min(1.0)
         self.slam0 = 1.0 / self._capacity(one).clamp_min(1.0)
+        self.p_norm = torch.linalg.vector_norm(self.p)
 
     def make_initials(self):
         if not self._ready:
@@ -212,12 +219,10 @@ class TVMCNFPDHG:
         nu_new = nu + (sigma * self.snu0) * self._balance(xb, Xb, yb)
         cap = self._capacity(xb)
         lam_new = torch.clamp(lam + (sigma * self.slam0) * (cap - self.c), min=0)
-        nm = nu_new.view(self.Q, self.H + 1, self.N)
-        grad_x = (nm[self.x_q, self.x_end_time, self.x_dst_node]
-                  - nm[self.x_q, self.x_t, self.x_src_node]
+        grad_x = (nu_new[self.x_dst_state] - nu_new[self.x_src_state]
                   + self._capacity_transpose(lam_new))
-        grad_X = nm[self.q_index, self.release, self.batch_src]
-        grad_y = -nm[self.y_q, self.y_t, self.y_dst_node]
+        grad_X = nu_new[self.source_state]
+        grad_y = -nu_new[self.y_state]
         x_new = torch.clamp(x - (tau * self.tx0) * (grad_x + self.p), min=0)
         tx = tau * self.tX0
         X_new = ((X - tx * grad_X + 2 * tx * self.W * self.d)
@@ -262,32 +267,46 @@ class TVMCNFPDHG:
 
             if it % check_interval == 0 or it == max_iter - 1:
                 bal_new = self._balance(x_new, X_new, y_new)
-                cap_slack = self._capacity(x_new) - self.c
-                rp_abs = torch.sqrt(bal_new.square().sum() + torch.clamp(cap_slack, min=0).square().sum())
+                cap_new = self._capacity(x_new)
+                cap_slack = cap_new - self.c
+                cap_violation = cap_slack.clamp_min(0)
+                rp_abs = torch.sqrt(torch.dot(bal_new, bal_new)
+                                    + torch.dot(cap_violation, cap_violation))
                 dnu, dlam = nu_new - nu, lam_new - lam
-                dm = dnu.view(self.Q, self.H + 1, self.N)
-                ktx = dm[self.x_q, self.x_end_time, self.x_dst_node] - dm[self.x_q, self.x_t, self.x_src_node] + self._capacity_transpose(dlam)
-                ktX = dm[self.q_index, self.release, self.batch_src]
-                kty = -dm[self.y_q, self.y_t, self.y_dst_node]
-                rd_abs = torch.sqrt(
-                    ((x_new - x).div(tau * self.tx0).add(ktx)).square().sum()
-                    + ((X_new - X).div(tau * self.tX0).add(ktX)).square().sum()
-                    + ((y_new - y).div(tau * self.ty0).add(kty)).square().sum()
-                )
-                rp = rp_abs if residual_mode == "abs" else rp_abs / (torch.linalg.vector_norm(bal_new) + torch.linalg.vector_norm(self._capacity(x_new))).clamp_min(1)
-                rd = rd_abs if residual_mode == "abs" else rd_abs / (torch.linalg.vector_norm(self.p) + torch.linalg.vector_norm(self._capacity_transpose(lam_new))).clamp_min(1)
-                cap_v = torch.clamp(cap_slack, min=0).max()
+                ktx = (dnu[self.x_dst_state] - dnu[self.x_src_state]
+                       + self._capacity_transpose(dlam))
+                ktX = dnu[self.source_state]
+                kty = -dnu[self.y_state]
+                rx = x_new - x
+                rx.div_(tau * self.tx0).add_(ktx)
+                rX = X_new - X
+                rX.div_(tau * self.tX0).add_(ktX)
+                ry = y_new - y
+                ry.div_(tau * self.ty0).add_(kty)
+                rd_abs = torch.sqrt(torch.dot(rx, rx) + torch.dot(rX, rX)
+                                    + torch.dot(ry, ry))
+                if residual_mode == "abs":
+                    rp, rd = rp_abs, rd_abs
+                else:
+                    rp_scale = (torch.linalg.vector_norm(bal_new)
+                                + torch.linalg.vector_norm(cap_new)).clamp_min(1)
+                    rd_scale = (self.p_norm + torch.linalg.vector_norm(
+                        self._capacity_transpose(lam_new))).clamp_min(1)
+                    rp, rd = rp_abs / rp_scale, rd_abs / rd_scale
+                cap_v = cap_violation.max()
                 last = (rp, rd, cap_v)
                 current = torch.maximum(rp, rd)
                 worsening = current > best * 1.05
-                xb_new = torch.where(worsening, x_new, xb_new)
-                Xb_new = torch.where(worsening, X_new, Xb_new)
-                yb_new = torch.where(worsening, y_new, yb_new)
+                # Decide both checkpoint branches with one host synchronization.
+                worsening, converged_now = torch.stack((
+                    worsening, (rp < tol) & (rd < tol))).tolist()
+                if worsening:
+                    xb_new, Xb_new, yb_new = x_new, X_new, y_new
                 best = torch.minimum(best, current)
                 if verbose:
                     print(f"Iter {it:7d} | r_p={rp.item():.3e} | r_d={rd.item():.3e} | cap={cap_v.item():.3e} | obj={self.objective(x_new, X_new).item():.6e} | pweight={pweight.item():.3e}")
-                # Early stopping is the only scalar decision that must reach Python.
-                if bool((rp < tol) & (rd < tol)):
+                # The same checkpoint transfer also decides early stopping.
+                if converged_now:
                     converged = True
                     # Return the same iterate whose residuals and objective were checked.
                     x, X, y, nu, lam = x_new, X_new, y_new, nu_new, lam_new
