@@ -9,7 +9,7 @@ LOG_DIR="${OUT_DIR}"
 CONDA_ENV_NAME="${CONDA_ENV_NAME:-mpax_env}"
 PYTHON_BIN="${PYTHON_BIN:-python}"
 EPS_ABS="${EPS_ABS:-1e-2}"
-EPS_REL="${EPS_REL:-1e-5}"
+EPS_REL="${EPS_REL:-1e-7}"
 
 # MPAX's JAX device 0 maps to the first CUDA device visible to this process.
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"

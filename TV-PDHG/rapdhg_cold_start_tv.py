@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+from math import isfinite
 from pathlib import Path
 from time import perf_counter
 from typing import Optional
@@ -16,17 +17,23 @@ import numpy as np
 import torch
 
 
+DEFAULT_PWEIGHT_LOG_STEP = 0.05
+
+
 class TVMCNFPDHG:
     """PDHG for TV-MCNF with release times, deadlines, and transit times."""
 
-    def __init__(self, dtype=torch.float32, device="cuda:0"):
+    def __init__(self, dtype=torch.float32, device="cuda:0",
+                 pweight_log_step=DEFAULT_PWEIGHT_LOG_STEP):
         self.device = torch.device(device)
         if self.device.type == "cuda" and not torch.cuda.is_available():
             raise RuntimeError("CUDA was requested but is unavailable")
         if dtype not in (torch.float32, torch.float64):
             raise ValueError("dtype must be torch.float32 or torch.float64")
+        if not isfinite(pweight_log_step) or pweight_log_step < 0:
+            raise ValueError("pweight_log_step must be finite and nonnegative")
         self.dtype = dtype
-        self.weight_update_scaling = 0.25
+        self.weight_update_scaling = float(pweight_log_step)
         self._ready = False
 
     def _tensor(self, value, dtype=None):
@@ -304,7 +311,10 @@ class TVMCNFPDHG:
                     xb_new, Xb_new, yb_new = x_new, X_new, y_new
                 best = torch.minimum(best, current)
                 if verbose:
-                    print(f"Iter {it:7d} | r_p={rp.item():.3e} | r_d={rd.item():.3e} | cap={cap_v.item():.3e} | obj={self.objective(x_new, X_new).item():.6e} | pweight={pweight.item():.3e}")
+                    obj = self.objective(x_new, X_new).item()
+                    print(f"Iter {it + 1:7d} | r_p={rp.item():.3e} | r_d={rd.item():.3e} "
+                          f"| cap={cap_v.item():.3e} | obj={obj:.6e} "
+                          f"| pweight={pweight.item():.3e}", flush=True)
                 # The same checkpoint transfer also decides early stopping.
                 if converged_now:
                     converged = True
@@ -333,7 +343,8 @@ class TVMCNFPDHG:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument("--problem", type=Path, required=True,
                         help="NPZ problem produced by abilene_problem.py")
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
@@ -342,8 +353,13 @@ if __name__ == "__main__":
     parser.add_argument("--tol", type=float, default=1e-2)
     parser.add_argument("--check-interval", type=int, default=100)
     parser.add_argument("--eta", type=float, default=0.95)
-    parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--pweight-log-step", type=float, default=DEFAULT_PWEIGHT_LOG_STEP,
+                        help="step size for changes to log(pweight), with 0 disabling adaptation")
+    parser.add_argument("--verbose", action="store_true",
+                        help="print iteration progress at each residual check")
     args = parser.parse_args()
+    if not isfinite(args.pweight_log_step) or args.pweight_log_step < 0:
+        parser.error("pweight-log-step must be finite and nonnegative")
     started = perf_counter()
     problem_spec = importlib.util.spec_from_file_location(
         "abilene_problem", Path(__file__).with_name("abilene_problem.py"))
@@ -353,11 +369,12 @@ if __name__ == "__main__":
     data = problem_module.load_problem(args.problem)
     metadata = json.loads(str(data["metadata_json"]))
     dtype = torch.float64 if args.dtype == "float64" else torch.float32
-    solver = TVMCNFPDHG(dtype=dtype, device=args.device)
+    solver = TVMCNFPDHG(dtype=dtype, device=args.device, pweight_log_step=args.pweight_log_step)
     solver.create_data_from_problem(data)
     print(f"Problem={args.problem} factor={metadata.get('factor')} seed={metadata.get('seed')} "
           f"N={data['num_nodes']} M={len(data['edge_src'])} Q={len(data['batch_demand'])} "
-          f"H={data['horizon']} device={args.device}")
+          f"H={data['horizon']} device={args.device} pweight_log_step={args.pweight_log_step}",
+          flush=args.verbose)
     x, X, y, _, _, info = solver.pdhg_solve(
         max_iter=args.max_iter, tol=args.tol, check_interval=args.check_interval,
         eta=args.eta, verbose=args.verbose)
