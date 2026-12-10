@@ -17,12 +17,13 @@ _problem_spec = importlib.util.spec_from_file_location(
 _problem = importlib.util.module_from_spec(_problem_spec)
 assert _problem_spec.loader is not None
 _problem_spec.loader.exec_module(_problem)
-_experiment_spec = importlib.util.spec_from_file_location(
-    "tv_pdhg_correctness_experiment", ROOT / "TV-PDHG" / "gurobi_main.py"
+_reference_spec = importlib.util.spec_from_file_location(
+    "tv_mcnf_mpax_solver", ROOT / "TV-MPAX" / "tv_mcnf_mpax_solver.py"
 )
-_experiment = importlib.util.module_from_spec(_experiment_spec)
-assert _experiment_spec.loader is not None
-_experiment_spec.loader.exec_module(_experiment)
+_reference = importlib.util.module_from_spec(_reference_spec)
+assert _reference_spec.loader is not None
+_reference_spec.loader.exec_module(_reference)
+TVMCNFMPAXSolver = _reference.TVMCNFMPAXSolver
 
 
 def solve_mosek(data: dict, *, verbose: bool = False) -> dict:
@@ -32,7 +33,7 @@ def solve_mosek(data: dict, *, verbose: bool = False) -> dict:
     except ImportError as exc:
         raise RuntimeError("MOSEK Python package is unavailable in this environment") from exc
 
-    x_keys, y_keys = _experiment.variable_indices(data)
+    x_keys, y_keys = TVMCNFMPAXSolver.variable_indices(data)
     q_count = len(data["batch_demand"])
     x_count, y_count = len(x_keys), len(y_keys)
     x_start, X_start, y_start = 0, x_count, x_count + q_count
@@ -109,6 +110,9 @@ def solve_mosek(data: dict, *, verbose: bool = False) -> dict:
         with mosek.Env() as env:
             with env.Task(0, 0) as task:
                 task.putintparam(mosek.iparam.log, 3 if verbose else 0)
+                if verbose:
+                    task.set_Stream(mosek.streamtype.log,
+                                    lambda message: print(message, end="", flush=True))
                 task.appendvars(variable_count)
                 task.appendcons(constraint_count)
                 var_ids = np.arange(variable_count, dtype=np.int32)
@@ -158,6 +162,25 @@ def _objective(data: dict, x_keys: list[tuple[int, int, int]], x: np.ndarray,
                  + np.dot(edge_cost, x))
 
 
+def solve_pdhg(data: dict, max_iter: int, tol: float, device: str) -> dict:
+    import torch
+    from rapdhg_cold_start_tv import TVMCNFPDHG
+
+    solver = TVMCNFPDHG(dtype=torch.float64, device=device)
+    solver.create_data_from_problem(data)
+    x, X, y, _, _, info = solver.pdhg_solve(
+        max_iter=max_iter, tol=tol, check_interval=100, verbose=False)
+    return {
+        "objective": info["objective"],
+        "x": x.cpu().numpy(),
+        "X": X.cpu().numpy(),
+        "y": y.cpu().numpy(),
+        "x_keys": list(zip(solver.x_e.tolist(), solver.x_q.tolist(), solver.x_t.tolist())),
+        "y_keys": list(zip(solver.y_q.tolist(), solver.y_t.tolist())),
+        "info": info,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--solver", choices=("mosek", "pdhg", "both"), default="mosek")
@@ -189,11 +212,11 @@ def main() -> None:
             parser.exit(2, f"{exc}\n")
     if args.solver in ("pdhg", "both"):
         run_started = perf_counter()
-        results["PDHG"] = _experiment.solve_pdhg(data, args.max_iter, args.tol, args.device)
+        results["PDHG"] = solve_pdhg(data, args.max_iter, args.tol, args.device)
         results["PDHG"]["wall_time"] = perf_counter() - run_started
 
     for name, result in results.items():
-        check = _experiment.metrics(data, result)
+        check = TVMCNFMPAXSolver.metrics(data, result)
         print(f"{name}: objective={check['objective']:.10g} "
               f"balance_max={check['balance_max']:.3e} "
               f"capacity_violation_max={check['capacity_violation_max']:.3e} "

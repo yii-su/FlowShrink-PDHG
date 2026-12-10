@@ -5,8 +5,8 @@
 - 数据：SNDlib Abilene 连续 6 小时，72 个 5 分钟 OD 矩阵；默认起点 `20040301-0000`，起点可通过 `--start` 指定，必须存在完整连续窗口。OD 矩阵提供真实时变需求，链路成本和容量按 protocol 合成。
 - 释放槽：\(r=0,\ldots,71\)。状态时域随服务窗口扩展为 \(H=71+L\)，容量数组为 \(M\times H\)，deadline 为 \(D_q=r_q+L\)。所有末端批次保留完整服务时间。
 - 流量字段单位为 Mbit/s，先乘 300 秒转换为每槽 Mbit，再用 72 槽全部正需求的中位数 \(d_{\rm ref}\) 归一化。容量按同一 \(d_{\rm ref}\) 尺度归一化。
-- 基础弧运输时间取 1 槽。Abilene 的经纬坐标用于构造弧基准代价：球面距离除以全网距离中位数。若以后启用距离运输时间，必须显式输入 `distance-km-per-slot`，不能从窗口长度反推。
-- \(L\) 由拓扑/需求的时间可行性设施选择：对六小时内出现的 OD 计算最短运输时间。基础窗口 \(L_{\rm base}\) 取这些最短时间的最大值，保证所有拓扑可达 OD 有时间可行路径；紧窗口取 75 分位数向上取整，宽窗口为 \(L_{\rm base}+2\)。problem metadata 保存三个窗口、不可行批次量和最终时域。因无等待弧，最短路按弧运输时间连续相加。
+- 距离方案按物理无向链路端点球面距离估计值的 90 分位数校准：Abilene 有 15 条物理链路，nearest-rank \(Q_{0.9}=1570.97\) km，故使用 `--travel-time-mode distance --distance-km-per-slot 785.49`（\(v_0=Q_{0.9}/2\)）。弧时延为 \(\tau_e=\max\{1,\lfloor \ell_e/v_0+0.5\rfloor\}\)，正反向弧相同。默认六小时窗口中，30 条有向弧的 1、2、3 槽数量分别为 24、4、2。该尺度是依 Abilene 端点球面距离分布确定的合成相对值，用于体现不同弧运输槽数及在途流量跨连续容量槽的耦合，不是真实运输时间或物理速度；不同实例重新按各自的 \(Q_{0.9}\) 校准，参数值之间不可作为速度比较。若按真实光纤传播时延并映射到当前 5 分钟槽，所有弧都会因最小 1 槽规则退化为 1 槽，无法达到本设计目的。主矩阵共享该尺度。弧基准代价仍为球面距离除以全网距离中位数；`hop` 可用于每弧 1 槽的对照。
+- 令 \(T_k=\min_{P:s_k\to d_k}\sum_{e\in P}\tau_e\)，只对六小时内出现正需求的 OD 商品计算；这里的最短路按整数弧运输时间加权，不按 hop 数计算。紧、基础/正常、宽服务窗口分别为 \(L_{\rm tight}=\max\{1,\lceil Q_{0.75}(T_k)\rceil\}\)、\(L_{\rm base}=\max_k T_k\)、\(L_{\rm wide}=L_{\rm base}+2\)，Abilene 当前得到 4、6、8 槽。默认六小时窗口的 tight 设置使 9,490 个批次中 2,146 个的最短路时延超过 deadline；base 与 wide 下均无此类时间不可行批次。基础窗口保证每个纳入的需求 OD 存在时间可行最短路，不保证容量可行；紧窗口允许部分较长时延 OD 因 deadline 不可服务；宽窗口比基础窗口多 2 槽，为较慢替代路径留出余量。无等待弧时，路径运输时间为沿途各弧 \(\tau_e\) 之和。problem metadata 保存三档窗口、最终时域以及所选窗口下不可行批次数和需求量；紧窗口的不可行比例会受整数时延和分位数并列影响，不一定恰为 25%。
 - 未交付权重为 \(w_q=\lambda\bar p_k/d_q\)，默认 \(\lambda=10\)，其中 \(\bar p_k\) 是静态基准成本下商品最短路代价。保留 `--lambda-weight` 用于后续敏感性研究。
 
 ## 因子矩阵
@@ -31,38 +31,50 @@
 
 服务窗口敏感性另加两项：`deadline_tight`、`deadline_wide`，保持静态成本/容量和其余参数不变。它们不并入主因子交互矩阵，避免把由可行路径集合变化造成的影响误归因于时变因素。容量基准负载率 \(\rho=0.8\) 先固定；若需要研究负载难度，再将其作为单独因子（建议 0.7、0.8、0.9），不要与主矩阵混跑。
 
-每个场景在多个可用的连续六小时窗口上重复。开发/复现阶段保留 `--seed` 输入，计划正式报告时可预注册 5 个 seed（1–5）；不要把随机种子当作因子解释。保存参数值与实际发生的跳变次数，72 槽有限长度下经验概率会偏离设定概率。
+每个场景在多个可用的连续六小时窗口上重复。开发/复现阶段保留 `--seed` 输入，正式报告时预注册 3 个 seed（1–3）；不要把随机种子当作因子解释。保存参数值与实际发生的跳变次数，72 槽有限长度下经验概率会偏离设定概率。
 
 ## 输出与对比
 
 - 每个 `.npz` problem 记录源矩阵路径、单位换算/归一化尺度、窗口起点、因子 cell、seed、\(L,H,\rho,\lambda\)、成本/容量实际变化次数及 deadline 不可行需求。
 - 结果至少报告：MOSEK objective、PDHG objective、两者相对目标差、PDHG 迭代数/残差/收敛状态、求解器时间和端到端时间、需求满足率、总 unmet demand、容量利用率分位数及最大值。
-- 同一 problem 文件必须由 MOSEK 和 PDHG 读取，保证目标函数、时变成本、容量、批次索引完全相同。
+- 同一场景和 seed 的四个求解器读取同一个 problem 文件，保证目标函数、时变成本、容量、批次索引完全相同。
 
 ## 可复用命令
 
+从仓库根目录运行。以下命令共用已生成的 `Joint-P50-A30`、seed 1 的 distance NPZ。
+
 ```bash
-python TV-PDHG/abilene_problem.py --list-factors
-python TV-PDHG/abilene_problem.py --start 20040301-0000 --factor joint_p0.5_a0.3 --seed 1 --output instances/abilene_6h_joint_s1.npz
-python TV-PDHG/mosek_main.py --problem instances/abilene_6h_joint_s1.npz --solver both --device cpu
-python TV-PDHG/rapdhg_cold_start_tv.py --problem instances/abilene_6h_joint_s1.npz --device cuda:0 --verbose
+problem=experiments/abilene_6h_distance785/instances/20040301-0000/joint_p0.5_a0.3-distance785-seed=1.npz
+conda run --no-capture-output -n pdpd python -u TV-PDHG/mosek_main.py \
+  --problem "$problem" --solver mosek --device cpu --verbose
+conda run --no-capture-output -n pdpd python -u TV-PDHG/cold_start_main.py \
+  --problem "$problem" --device cuda:0 --verbose
+conda run --no-capture-output -n pdpd python -u TV-PDHG/rapdhg_warm_start_tv.py \
+  --problem "$problem" --device cuda:0 --verbose
+CUDA_VISIBLE_DEVICES=0 conda run --no-capture-output -n mpax_env python -u TV-MPAX/main.py \
+  --problem "$problem" --device gpu --eps-abs 1e-2 --eps-rel 1e-7 --verbose
 ```
 
-## 实验运行方法
+## PDHG冷热启动与MOSEK参考解的fastcheck实验运行方法
 
 在scripts目录下创建运行脚本，满足如下要求：
-- 运行设备：指定cuda:0运行PDHG，CPU运行mosek。
+- 脚本名称：
+    - run_abilene_6h_pdhg_cold_start_fastcheck.sh
+    - run_abilene_6h_pdhg_warm_start_fastcheck.sh
+    - run_abilene_6h_mosek.sh
+- 运行设备：指定cuda:0运行PDHG，CPU运行mosek。沙箱中需要提权运行，否则GPU不可见
 - 运行conda环境：pdpd
 - 13+2个场景组合
-- mosek参考解运行1轮
-- PDHG解运行1轮warm-up（不记录数据）+10轮measured（记录数据）
+- mosek参考解，PDHG冷启动、热启动各运行1轮
 - 随机种子seed选择3个：{1,2,3}
-- 其余参数采用默认值
-- 原始实验运行输出log存放到experiments/abilene_6h下。文件命名方式：场景-种子-求解器.txt
-    - 例：Cost-P10-A10-seed=2-pdhg_cold_start.txt；Cap-P50-A30-seed=1-mosek.txt
-    - 记录完整，后续计划实现pdhg_warm_start求解器，但本次实验暂不涉及
+- 其他参数采用默认值
+- distance785 日志存放到 `experiments/abilene_6h/distance785/`，可用 `OUT_DIR` 指定日志目录。开启 `--verbose` 收集并展示求解进度。文件命名方式：场景-种子-求解器-fastcheck.txt。MOSEK 参考解的文件名省略 fastcheck
+    - 例：Cost-P10-A10-seed=2-pdhg_cold_start-fastcheck.txt
+    - Static-Ref-seed=3-pdhg_warm_start-fastcheck.txt
+    - Cap-P50-A30-seed=1-mosek.txt
+- 实验log文件在一轮运行前后加入明显的delimiter，写明本轮运行的参数设置
 
-## MPAX求解器快速验证实验运行方法
+## MPAX求解器fastcheck实验运行方法
 
 在scripts目录下创建MPAX求解器快速验证脚本，满足如下要求：
 - 脚本名称：run_abilene_6h_mpax_fastcheck.sh
@@ -70,7 +82,7 @@ python TV-PDHG/rapdhg_cold_start_tv.py --problem instances/abilene_6h_joint_s1.n
 - 运行conda环境：mpax_env
 - 13+2个场景组合只运行1轮
 - 随机种子seed选择3个：{1,2,3}
-- 开启MPAX的jit功能，以获得最佳性能；MPAX求解器的收敛判断条件为：绝对残差满足要求 or 相对残差满足要求。此处设置绝对残差tol=1e-2，相对残差tol=1e-4。在较大的实例中，往往相对残差先达标判断收敛，如果把相对残差tol设置得很小，追求绝对残差达标，可能导致残差反复震荡，MPAX无法在预期时间内（通常120s）收敛。其他参数采用默认值
-- 原始实验运行输出log存放到experiments/abilene_6h下。文件命名方式：场景-种子-求解器-fastcheck.txt
+- 开启MPAX的jit功能，以获得最佳性能；设置绝对残差tol=1e-2，相对残差tol=1e-7。其他参数采用默认值。关闭MPAX自身的warm start（它依赖前序解的结果，本质属于perturbation热启动）
+- distance785 日志存放到 `experiments/abilene_6h/distance785/`，可用 `OUT_DIR` 指定日志目录。开启 `--verbose`，在终端显示迭代进度并同步写入日志。文件命名方式：场景-种子-求解器-fastcheck.txt
     - 例：Static-Ref-seed=3-mpax-fastcheck.txt
-    - 输出说明本轮运行的参数信息
+- 实验log文件在一轮运行前后加入明显的delimiter，写明本轮运行的参数设置

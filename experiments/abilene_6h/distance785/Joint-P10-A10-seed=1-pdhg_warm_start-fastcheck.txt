@@ -1,0 +1,85 @@
+======================================================================
+BEGIN PDHG FASTCHECK ROUND 1/1 | scenario=Joint-P10-A10 | seed=1 | 2026-12-10T14:04:24+08:00
+CONFIG start=20040301-0000 solver=pdhg_warm_start environment=pdpd travel_time_mode=distance distance_km_per_slot=785.49
+COMMAND: python -u TV-PDHG/rapdhg_warm_start_tv.py --problem /home/qidong/flowshrink/FlowShrink-PDHG/experiments/abilene_6h_distance785/instances/20040301-0000/joint_p0.1_a0.1-distance785-seed=1.npz --device cuda:0 --verbose
+----------------------------------------------------------------------
+Problem=/home/qidong/flowshrink/FlowShrink-PDHG/experiments/abilene_6h_distance785/instances/20040301-0000/joint_p0.1_a0.1-distance785-seed=1.npz factor=joint_p0.1_a0.1 seed=1 N=12 M=30 Q=9490 H=77 dtype=float64 device=cuda:0 warm_start_batches=10 pweight_log_step=0.05
+Warm start: initialization_time_s=0.2028218359919265 batches=10 deadline_feasible_batches=9490 routed_batches=9490 routed_batch_rounds=94900 delivered_flow=18156.87849336073 capacity_price_scale=2.0 initial_capacity_violation=12.775281559013596 initial_capacity_price_max=1.3373574912632724 topologically_unreachable_batches=0 deadline_exceeded_batches=0
+Iter       1 | r_p=9.332e+01 | r_d=3.569e+01 | cap=1.207e+01 | obj=4.312661e+04 | pweight=1.000e+00
+Iter     101 | r_p=1.636e+01 | r_d=4.159e+00 | cap=9.157e+00 | obj=4.490366e+04 | pweight=1.051e+00
+Iter     201 | r_p=7.668e+00 | r_d=2.591e+00 | cap=2.708e+00 | obj=4.502501e+04 | pweight=1.105e+00
+Iter     301 | r_p=6.990e+00 | r_d=2.085e+00 | cap=3.086e+00 | obj=4.452341e+04 | pweight=1.162e+00
+Iter     401 | r_p=7.566e+00 | r_d=1.604e+00 | cap=2.315e+00 | obj=4.394959e+04 | pweight=1.221e+00
+Iter     501 | r_p=7.841e+00 | r_d=1.200e+00 | cap=2.777e+00 | obj=4.383311e+04 | pweight=1.284e+00
+Iter     601 | r_p=4.565e+00 | r_d=9.864e-01 | cap=2.398e+00 | obj=4.376719e+04 | pweight=1.350e+00
+Iter     701 | r_p=4.006e+00 | r_d=8.395e-01 | cap=1.530e+00 | obj=4.364795e+04 | pweight=1.419e+00
+Iter     801 | r_p=4.335e+00 | r_d=7.257e-01 | cap=1.168e+00 | obj=4.358424e+04 | pweight=1.492e+00
+Iter     901 | r_p=2.792e+00 | r_d=6.021e-01 | cap=9.319e-01 | obj=4.359555e+04 | pweight=1.568e+00
+Iter    1001 | r_p=3.053e+00 | r_d=5.874e-01 | cap=8.096e-01 | obj=4.353895e+04 | pweight=1.649e+00
+Iter    1101 | r_p=2.627e+00 | r_d=4.909e-01 | cap=8.637e-01 | obj=4.353574e+04 | pweight=1.733e+00
+Iter    1201 | r_p=2.225e+00 | r_d=4.123e-01 | cap=8.553e-01 | obj=4.354148e+04 | pweight=1.822e+00
+Iter    1301 | r_p=1.896e+00 | r_d=4.258e-01 | cap=4.960e-01 | obj=4.351939e+04 | pweight=1.916e+00
+Iter    1401 | r_p=1.497e+00 | r_d=3.632e-01 | cap=4.091e-01 | obj=4.352686e+04 | pweight=2.014e+00
+Iter    1501 | r_p=1.214e+00 | r_d=3.330e-01 | cap=4.750e-01 | obj=4.352840e+04 | pweight=2.117e+00
+Iter    1601 | r_p=1.501e+00 | r_d=2.871e-01 | cap=4.865e-01 | obj=4.351546e+04 | pweight=2.226e+00
+Iter    1701 | r_p=9.688e-01 | r_d=3.015e-01 | cap=2.883e-01 | obj=4.352200e+04 | pweight=2.340e+00
+Iter    1801 | r_p=1.001e+00 | r_d=2.628e-01 | cap=3.654e-01 | obj=4.351835e+04 | pweight=2.460e+00
+Iter    1901 | r_p=9.478e-01 | r_d=2.430e-01 | cap=3.032e-01 | obj=4.351380e+04 | pweight=2.586e+00
+Iter    2001 | r_p=7.699e-01 | r_d=2.373e-01 | cap=2.448e-01 | obj=4.351655e+04 | pweight=2.718e+00
+Iter    2101 | r_p=7.106e-01 | r_d=2.259e-01 | cap=2.216e-01 | obj=4.351367e+04 | pweight=2.858e+00
+Iter    2201 | r_p=6.660e-01 | r_d=2.066e-01 | cap=2.510e-01 | obj=4.351517e+04 | pweight=3.004e+00
+Iter    2301 | r_p=5.334e-01 | r_d=2.073e-01 | cap=1.773e-01 | obj=4.351333e+04 | pweight=3.158e+00
+Iter    2401 | r_p=5.330e-01 | r_d=1.919e-01 | cap=2.370e-01 | obj=4.351377e+04 | pweight=3.320e+00
+Iter    2501 | r_p=5.150e-01 | r_d=1.803e-01 | cap=2.069e-01 | obj=4.351362e+04 | pweight=3.490e+00
+Iter    2601 | r_p=4.441e-01 | r_d=1.741e-01 | cap=1.877e-01 | obj=4.351222e+04 | pweight=3.669e+00
+Iter    2701 | r_p=3.471e-01 | r_d=1.783e-01 | cap=1.237e-01 | obj=4.351387e+04 | pweight=3.857e+00
+Iter    2801 | r_p=3.706e-01 | r_d=1.529e-01 | cap=1.103e-01 | obj=4.351240e+04 | pweight=4.055e+00
+Iter    2901 | r_p=2.997e-01 | r_d=1.549e-01 | cap=1.245e-01 | obj=4.351263e+04 | pweight=4.263e+00
+Iter    3001 | r_p=2.864e-01 | r_d=1.472e-01 | cap=8.582e-02 | obj=4.351215e+04 | pweight=4.482e+00
+Iter    3101 | r_p=2.528e-01 | r_d=1.406e-01 | cap=7.677e-02 | obj=4.351250e+04 | pweight=4.711e+00
+Iter    3201 | r_p=2.526e-01 | r_d=1.256e-01 | cap=1.067e-01 | obj=4.351286e+04 | pweight=4.953e+00
+Iter    3301 | r_p=2.055e-01 | r_d=1.274e-01 | cap=1.190e-01 | obj=4.351290e+04 | pweight=5.207e+00
+Iter    3401 | r_p=1.863e-01 | r_d=1.218e-01 | cap=1.081e-01 | obj=4.351324e+04 | pweight=5.474e+00
+Iter    3501 | r_p=1.875e-01 | r_d=1.078e-01 | cap=7.896e-02 | obj=4.351261e+04 | pweight=5.755e+00
+Iter    3601 | r_p=1.715e-01 | r_d=1.016e-01 | cap=6.524e-02 | obj=4.351230e+04 | pweight=6.050e+00
+Iter    3701 | r_p=1.293e-01 | r_d=1.071e-01 | cap=4.883e-02 | obj=4.351221e+04 | pweight=6.360e+00
+Iter    3801 | r_p=1.199e-01 | r_d=9.767e-02 | cap=5.440e-02 | obj=4.351212e+04 | pweight=6.360e+00
+Iter    3901 | r_p=1.316e-01 | r_d=8.162e-02 | cap=5.372e-02 | obj=4.351223e+04 | pweight=6.360e+00
+Iter    4001 | r_p=1.172e-01 | r_d=7.762e-02 | cap=5.640e-02 | obj=4.351225e+04 | pweight=6.686e+00
+Iter    4101 | r_p=7.948e-02 | r_d=8.050e-02 | cap=3.472e-02 | obj=4.351247e+04 | pweight=7.029e+00
+Iter    4201 | r_p=7.910e-02 | r_d=7.901e-02 | cap=5.351e-02 | obj=4.351241e+04 | pweight=7.029e+00
+Iter    4301 | r_p=9.000e-02 | r_d=6.845e-02 | cap=4.849e-02 | obj=4.351242e+04 | pweight=7.029e+00
+Iter    4401 | r_p=9.236e-02 | r_d=5.723e-02 | cap=3.910e-02 | obj=4.351240e+04 | pweight=7.389e+00
+Iter    4501 | r_p=8.319e-02 | r_d=5.788e-02 | cap=4.239e-02 | obj=4.351236e+04 | pweight=7.768e+00
+Iter    4601 | r_p=4.682e-02 | r_d=6.235e-02 | cap=2.097e-02 | obj=4.351224e+04 | pweight=8.166e+00
+Iter    4701 | r_p=5.075e-02 | r_d=5.577e-02 | cap=1.558e-02 | obj=4.351215e+04 | pweight=7.768e+00
+Iter    4801 | r_p=6.022e-02 | r_d=4.261e-02 | cap=2.034e-02 | obj=4.351219e+04 | pweight=7.768e+00
+Iter    4901 | r_p=4.600e-02 | r_d=4.156e-02 | cap=1.965e-02 | obj=4.351221e+04 | pweight=8.166e+00
+Iter    5001 | r_p=3.987e-02 | r_d=4.542e-02 | cap=2.367e-02 | obj=4.351225e+04 | pweight=8.166e+00
+Iter    5101 | r_p=4.102e-02 | r_d=4.198e-02 | cap=2.525e-02 | obj=4.351226e+04 | pweight=8.166e+00
+Iter    5201 | r_p=4.624e-02 | r_d=3.344e-02 | cap=2.241e-02 | obj=4.351226e+04 | pweight=8.166e+00
+Iter    5301 | r_p=3.886e-02 | r_d=3.162e-02 | cap=1.689e-02 | obj=4.351230e+04 | pweight=8.585e+00
+Iter    5401 | r_p=2.595e-02 | r_d=3.250e-02 | cap=1.620e-02 | obj=4.351229e+04 | pweight=8.585e+00
+Iter    5501 | r_p=2.678e-02 | r_d=2.876e-02 | cap=1.548e-02 | obj=4.351226e+04 | pweight=8.166e+00
+Iter    5601 | r_p=2.727e-02 | r_d=2.370e-02 | cap=1.060e-02 | obj=4.351222e+04 | pweight=8.166e+00
+Iter    5701 | r_p=2.473e-02 | r_d=2.285e-02 | cap=8.530e-03 | obj=4.351220e+04 | pweight=8.166e+00
+Iter    5801 | r_p=2.267e-02 | r_d=2.284e-02 | cap=1.000e-02 | obj=4.351220e+04 | pweight=8.166e+00
+Iter    5901 | r_p=2.403e-02 | r_d=1.991e-02 | cap=1.338e-02 | obj=4.351219e+04 | pweight=8.166e+00
+Iter    6001 | r_p=2.394e-02 | r_d=1.654e-02 | cap=1.245e-02 | obj=4.351223e+04 | pweight=8.166e+00
+Iter    6101 | r_p=1.775e-02 | r_d=1.656e-02 | cap=1.005e-02 | obj=4.351225e+04 | pweight=8.585e+00
+Iter    6201 | r_p=1.058e-02 | r_d=1.723e-02 | cap=4.600e-03 | obj=4.351227e+04 | pweight=8.585e+00
+Iter    6301 | r_p=1.341e-02 | r_d=1.494e-02 | cap=7.690e-03 | obj=4.351226e+04 | pweight=8.166e+00
+Iter    6401 | r_p=1.598e-02 | r_d=1.116e-02 | cap=6.569e-03 | obj=4.351224e+04 | pweight=8.166e+00
+Iter    6501 | r_p=1.400e-02 | r_d=1.108e-02 | cap=4.820e-03 | obj=4.351222e+04 | pweight=8.585e+00
+Iter    6601 | r_p=8.954e-03 | r_d=1.312e-02 | cap=3.458e-03 | obj=4.351221e+04 | pweight=9.025e+00
+Iter    6701 | r_p=1.048e-02 | r_d=1.206e-02 | cap=6.578e-03 | obj=4.351220e+04 | pweight=8.585e+00
+Iter    6801 | r_p=1.349e-02 | r_d=8.550e-03 | cap=6.818e-03 | obj=4.351221e+04 | pweight=8.585e+00
+Iter    6901 | r_p=1.103e-02 | r_d=7.559e-03 | cap=6.098e-03 | obj=4.351222e+04 | pweight=9.025e+00
+Iter    7001 | r_p=5.818e-03 | r_d=9.374e-03 | cap=2.388e-03 | obj=4.351223e+04 | pweight=9.488e+00
+Converged after 7001 iterations: {'primal': 0.005817761479623776, 'dual': 0.009373913835770199, 'capacity_violation': 0.0023883089348819553, 'objective': 43512.23234874862, 'iterations': 7001, 'converged': True, 'solver_time_s': 8.526966792007443}
+objective=43512.2323487 delivered=18097.989/19097.375 delivery_rate=0.947669 iterations=7001 converged=True primal_residual=5.818e-03 dual_residual=9.374e-03 capacity_violation_max=2.388e-03
+solver_time_s=8.526967 end_to_end_time_s=10.192512
+RUN_TOTAL_TIME_SEC: 12.307069
+RUN_EXIT_STATUS: 0
+END PDHG FASTCHECK ROUND 1/1 | scenario=Joint-P10-A10 | seed=1 | status=0 | 2026-12-10T14:04:36+08:00
+======================================================================

@@ -52,8 +52,8 @@ class TVMCNFWarmStartPDHG(TVMCNFPDHG):
         self.slot_cost = self._tensor(np.where(costs > 0, costs, reference_cost).T.reshape(-1))
         return shape
 
-    def _fastest_time_feasible_batches(self):
-        """Check release-to-deadline reachability for each transit-time profile."""
+    def _init_unreachable_duals(self, nu, times):
+        """Classify batches and fill zero-delivery certificates using each APSP result."""
         import sys
 
         project_root = str(Path(__file__).resolve().parents[1])
@@ -66,20 +66,27 @@ class TVMCNFWarmStartPDHG(TVMCNFPDHG):
         profiles, profile_id = np.unique(
             self.tau.T.cpu().numpy(), axis=0, return_inverse=True)
         src, dst = self.edge_src.cpu().numpy(), self.edge_dst.cpu().numpy()
-        batch_src = self.batch_src.cpu().numpy()
-        batch_dst = self.batch_dst.cpu().numpy()
-        windows = (self.deadline - self.release).cpu().numpy()
-        feasible = np.zeros(self.Q, dtype=bool)
+        windows = self.deadline - self.release
+        threshold = 2 * self.W * self.d
+        fastest = torch.empty(self.Q, device=self.device, dtype=torch.float64)
         for profile, travel in enumerate(profiles):
-            # Use the shortest physical edge when there are parallel arcs.
+            # Retain zero-capacity arcs for closure on all model flow variables.
             weights = np.full((self.N, self.N), np.inf)
             np.minimum.at(weights, (src, dst), travel)
-            matrix = self._tensor(weights, torch.float64)
-            distances, _, _ = apsp(matrix, device=self.device, dtype=torch.float64)
-            q = np.flatnonzero(profile_id == profile)
-            fastest = distances.cpu().numpy()[batch_src[q], batch_dst[q]]
-            feasible[q] = fastest <= windows[q]
-        return self._tensor(feasible, torch.bool)
+            distances, _, _ = apsp(
+                self._tensor(weights, torch.float64), device=self.device, dtype=torch.float64)
+            q = self._tensor(np.flatnonzero(profile_id == profile), torch.long)
+            travel_times = distances[self.batch_src[q], self.batch_dst[q]]
+            fastest[q] = travel_times
+            unreachable = q[travel_times > windows[q]]
+
+            elapsed = times - self.release[unreachable, None]
+            in_window = (elapsed >= 0) & (times <= self.deadline[unreachable, None])
+            from_source = distances[self.batch_src[unreachable]]
+            envelope = in_window[..., None] & (from_source[:, None, :] <= elapsed[..., None])
+            nu[unreachable] = torch.where(envelope, threshold[unreachable, None, None], 0.0)
+            del distances
+        return fastest <= windows, torch.isinf(fastest)
 
     def _routing_edges(self, active):
         """Group admissible compressed flow indices by departure time."""
@@ -139,10 +146,12 @@ class TVMCNFWarmStartPDHG(TVMCNFPDHG):
             torch.cuda.synchronize(self.device)
         started = perf_counter()
 
-        active = self._fastest_time_feasible_batches()
+        x, X, y, nu, price = super().make_initials()
+        nu = nu.view(self.Q, self.H + 1, self.N)
+        times = torch.arange(self.H + 1, device=self.device)
+        active, disconnected = self._init_unreachable_duals(nu, times)
         edges, by_slot = self._routing_edges(active)
         max_hops = int((self.deadline - self.release).max().item())
-        x, X, y, _, price = super().make_initials()
         positive = self.c > 0
         denominator = torch.where(positive, self.c, 1.0)
         routed = torch.zeros_like(self.release)
@@ -173,12 +182,14 @@ class TVMCNFWarmStartPDHG(TVMCNFPDHG):
         potential = potential.view(self.Q, self.H + 1, self.N)
         finite = torch.isfinite(potential)
         max_finite = torch.where(finite, potential, 0.0).amax(dim=(1, 2), keepdim=True)
-        times = torch.arange(self.H + 1, device=self.device)
         in_window = ((times >= self.release[:, None]) & (times <= self.deadline[:, None]))
-        nu = torch.where(finite, potential, torch.where(in_window[..., None], max_finite, 0.0))
+        routing_nu = torch.where(
+            finite, potential, torch.where(in_window[..., None], max_finite, 0.0))
+        torch.where(active[:, None, None], routing_nu, nu, out=nu)
         diagnostics = torch.stack((
             active.sum(), (routed > 0).sum(), routed.sum(), X.sum(),
             (load - self.c).clamp_min(0).max(), price.max(),
+            disconnected.sum(), (~active & ~disconnected).sum(),
         )).tolist()
         self.warm_start_info = {
             "initialization_time_s": perf_counter() - started,
@@ -190,6 +201,8 @@ class TVMCNFWarmStartPDHG(TVMCNFPDHG):
             "capacity_price_scale": self.capacity_price_scale,
             "initial_capacity_violation": diagnostics[4],
             "initial_capacity_price_max": diagnostics[5],
+            "topologically_unreachable_batches": int(diagnostics[6]),
+            "deadline_exceeded_batches": int(diagnostics[7]),
         }
         return x, X, y, nu.flatten(), price
 

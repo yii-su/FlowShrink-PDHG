@@ -254,7 +254,8 @@ class TVMCNFMPAXSolver:
         qp = create_qp(Q, c, A, b, G, h, lower, upper, use_sparse_matrix=True)
         solver = raPDHG(eps_abs=self.eps_abs, eps_rel=self.eps_rel,
                         iteration_limit=self.iteration_limit,
-                        verbose=self.verbose, jit=self.jit, unroll=not self.jit)
+                        verbose=self.verbose, jit=self.jit, unroll=not self.jit,
+                        warm_start=False)
         started = perf_counter()
         result = solver.optimize(qp)
         runtime = perf_counter() - started

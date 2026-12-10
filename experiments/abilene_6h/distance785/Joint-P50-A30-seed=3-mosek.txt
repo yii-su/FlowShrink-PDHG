@@ -1,0 +1,93 @@
+======================================================================
+BEGIN MOSEK ROUND 1/1 | scenario=Joint-P50-A30 | seed=3 | 2026-12-10T13:49:01+08:00
+CONFIG start=20040301-0000 solver=mosek environment=pdpd travel_time_mode=distance distance_km_per_slot=785.49
+COMMAND: python -u TV-PDHG/mosek_main.py --problem /home/qidong/flowshrink/FlowShrink-PDHG/experiments/abilene_6h_distance785/instances/20040301-0000/joint_p0.5_a0.3-distance785-seed=3.npz --solver mosek --device cpu --verbose
+----------------------------------------------------------------------
+Problem=/home/qidong/flowshrink/FlowShrink-PDHG/experiments/abilene_6h_distance785/instances/20040301-0000/joint_p0.5_a0.3-distance785-seed=3.npz protocol=abilene_6h_tv_mcnf_v1 N=12 M=30 Q=9490 H=77 seed=3
+Problem
+  Name                   :                 
+  Objective sense        : minimize        
+  Type                   : QO (quadratic optimization problem)
+  Constraints            : 799470          
+  Affine conic cons.     : 0               
+  Disjunctive cons.      : 0               
+  Cones                  : 0               
+  Scalar variables       : 1708200         
+  Matrix variables       : 0               
+  Integer variables      : 0               
+
+Optimizer started.
+Quadratic to conic reformulation started.
+Quadratic to conic reformulation terminated. Time: 0.14    
+Presolve started.
+Eliminator started.
+Freed constraints in eliminator : 262989
+Eliminator terminated.
+Linear dependency checker started.
+Linear dependency checker terminated.
+Eliminator started.
+Freed constraints in eliminator : 36081
+Eliminator terminated.
+Eliminator - tries                  : 2                 time                   : 0.00            
+Lin. dep.  - tries                  : 1                 time                   : 0.15            
+Lin. dep.  - primal attempts        : 1                 successes              : 1               
+Lin. dep.  - dual attempts          : 0                 successes              : 0               
+Lin. dep.  - primal deps.           : 0                 dual deps.             : 0               
+Presolve terminated. Time: 1.92    
+Optimizer  - threads                : 12              
+Optimizer  - solved problem         : the primal      
+Optimizer  - Constraints            : 28257           
+Optimizer  - Cones                  : 1               
+Optimizer  - Scalar variables       : 125615            conic                  : 9492            
+Optimizer  - Semi-definite variables: 0                 scalarized             : 0               
+Factor     - setup time             : 0.52            
+Factor     - dense det. time        : 0.00              GP order time          : 0.00            
+Factor     - nonzeros before factor : 4.71e+05          after factor           : 9.25e+05        
+Factor     - dense dim.             : 2                 flops                  : 8.20e+07        
+ITE PFEAS    DFEAS    GFEAS    PRSTATUS   POBJ              DOBJ              MU       TIME  
+0   8.5e+01  3.6e+00  2.4e+00  0.00e+00   8.418886041e+01   -8.418886041e+01  1.0e+00  2.80  
+1   8.1e+01  3.5e+00  2.2e+00  4.29e-01   -3.436611943e+04  -3.452720234e+04  9.5e-01  2.88  
+2   7.1e+01  3.0e+00  1.6e+00  4.66e-01   -1.133533308e+05  -1.134950738e+05  8.3e-01  2.96  
+3   6.2e+01  2.6e+00  1.2e+00  6.98e-01   -1.694362981e+05  -1.695591170e+05  7.3e-01  3.02  
+4   5.3e+01  2.3e+00  8.7e-01  1.04e+00   -2.222522626e+05  -2.223525632e+05  6.3e-01  3.09  
+5   4.3e+01  1.8e+00  5.4e-01  1.36e+00   -2.764862123e+05  -2.765592477e+05  5.1e-01  3.16  
+6   3.5e+01  1.5e+00  3.3e-01  1.65e+00   -3.156541026e+05  -3.157045289e+05  4.1e-01  3.22  
+7   2.3e+01  9.8e-01  1.5e-01  1.79e+00   -3.554900942e+05  -3.555161746e+05  2.7e-01  3.28  
+8   1.6e+01  6.7e-01  7.2e-02  1.79e+00   -3.752910088e+05  -3.753054283e+05  1.8e-01  3.34  
+9   9.3e+00  4.0e-01  3.0e-02  1.64e+00   -3.885068677e+05  -3.885140478e+05  1.1e-01  3.40  
+10  8.1e+00  3.4e-01  2.4e-02  1.45e+00   -3.910345487e+05  -3.910405823e+05  9.5e-02  3.48  
+11  4.9e+00  2.1e-01  1.1e-02  1.40e+00   -3.971132418e+05  -3.971165895e+05  5.8e-02  3.54  
+12  4.1e+00  1.8e-01  8.1e-03  1.26e+00   -3.987937639e+05  -3.987965508e+05  4.9e-02  3.60  
+13  3.1e+00  1.3e-01  5.1e-03  1.22e+00   -4.011901915e+05  -4.011922119e+05  3.6e-02  3.66  
+14  2.4e+00  1.0e-01  3.5e-03  1.17e+00   -4.028141078e+05  -4.028156775e+05  2.8e-02  3.72  
+15  1.9e+00  8.2e-02  2.5e-03  1.13e+00   -4.041051020e+05  -4.041063479e+05  2.3e-02  3.78  
+16  1.5e+00  6.3e-02  1.6e-03  1.10e+00   -4.053732343e+05  -4.053741858e+05  1.7e-02  3.85  
+17  1.0e+00  4.4e-02  9.5e-04  1.08e+00   -4.066923259e+05  -4.066929948e+05  1.2e-02  3.93  
+18  7.9e-01  3.4e-02  6.2e-04  1.04e+00   -4.075143796e+05  -4.075148894e+05  9.3e-03  3.99  
+19  5.6e-01  2.4e-02  3.6e-04  1.03e+00   -4.082983888e+05  -4.082987513e+05  6.6e-03  4.07  
+20  3.5e-01  1.5e-02  1.7e-04  1.02e+00   -4.090570001e+05  -4.090572270e+05  4.1e-03  4.13  
+21  2.5e-01  1.1e-02  1.0e-04  1.01e+00   -4.094373356e+05  -4.094374979e+05  2.9e-03  4.20  
+22  1.7e-01  7.2e-03  5.7e-05  1.01e+00   -4.097545918e+05  -4.097547022e+05  2.0e-03  4.26  
+23  1.3e-01  5.7e-03  4.0e-05  1.01e+00   -4.098988941e+05  -4.098989819e+05  1.6e-03  4.32  
+24  7.5e-02  3.2e-03  1.6e-05  1.01e+00   -4.101527166e+05  -4.101527659e+05  8.8e-04  4.39  
+25  5.0e-02  2.1e-03  8.7e-06  1.00e+00   -4.102672769e+05  -4.102673099e+05  5.9e-04  4.45  
+26  2.9e-02  1.2e-03  3.7e-06  1.00e+00   -4.103679611e+05  -4.103679803e+05  3.4e-04  4.51  
+27  1.8e-02  7.7e-04  1.8e-06  1.00e+00   -4.104236985e+05  -4.104237105e+05  2.1e-04  4.58  
+28  1.5e-02  6.4e-04  1.4e-06  1.00e+00   -4.104398844e+05  -4.104398944e+05  1.8e-04  4.64  
+29  1.2e-02  5.3e-04  1.0e-06  1.00e+00   -4.104534645e+05  -4.104534727e+05  1.5e-04  4.70  
+30  3.8e-03  1.6e-04  1.7e-07  1.00e+00   -4.105005559e+05  -4.105005585e+05  4.5e-05  4.77  
+31  1.2e-03  5.2e-05  3.0e-08  1.00e+00   -4.105163123e+05  -4.105163131e+05  1.4e-05  4.84  
+32  2.4e-04  1.0e-05  2.6e-09  1.00e+00   -4.105225015e+05  -4.105225016e+05  2.8e-06  4.90  
+33  6.2e-05  9.4e-06  2.7e-10  1.00e+00   -4.105236448e+05  -4.105236449e+05  7.3e-07  4.96  
+34  1.4e-05  4.0e-05  6.7e-11  1.00e+00   -4.105239665e+05  -4.105239665e+05  1.7e-07  5.05  
+35  2.5e-06  7.1e-05  7.2e-11  1.00e+00   -4.105240476e+05  -4.105240477e+05  2.9e-08  5.11  
+Optimizer terminated. Time: 5.36    
+
+MOSEK: objective=43998.94849 balance_max=3.961e-09 capacity_violation_max=0.000e+00 delivery_identity_max=6.446e-09 bounds_violation_max=1.532e-14
+MOSEK status=solsta.optimal solver_time_s=5.360 wall_time_s=8.649
+MOSEK check: PASS (tolerance=1e-05)
+end_to_end_time_s=11.116
+RUN_TOTAL_TIME_SEC: 11.347329
+RUN_EXIT_STATUS: 0
+END MOSEK ROUND 1/1 | scenario=Joint-P50-A30 | seed=3 | status=0 | 2026-12-10T13:49:12+08:00
+======================================================================

@@ -201,9 +201,10 @@ def build_problem(*, start="20040301-0000", factor="static", seed=1,
     if travel_time_mode == "hop":
         tau = np.ones(len(edge_src), dtype=np.int64)
     else:
-        if distance_km_per_slot is None or distance_km_per_slot <= 0:
-            raise ValueError("distance mode requires positive --distance-km-per-slot")
-        tau = np.maximum(1, np.ceil(length / distance_km_per_slot)).astype(np.int64)
+        if (distance_km_per_slot is None or not np.isfinite(distance_km_per_slot)
+                or distance_km_per_slot <= 0):
+            raise ValueError("distance mode requires finite positive --distance-km-per-slot")
+        tau = np.maximum(1, np.floor(length / distance_km_per_slot + 0.5)).astype(np.int64)
     adjacency = [[] for _ in names]
     for e, (u, v) in enumerate(zip(edge_src, edge_dst)):
         adjacency[int(u)].append((int(v), e, tau[e]))
@@ -251,6 +252,7 @@ def build_problem(*, start="20040301-0000", factor="static", seed=1,
         "release_slots": RELEASE_SLOTS, "horizon": H, "factor": factor, "cell": cell,
         "seed": seed, "lambda_weight": lambda_weight, "rho": rho,
         "travel_time_mode": travel_time_mode, "distance_km_per_slot": distance_km_per_slot,
+        "travel_time_rounding": "half_up" if travel_time_mode == "distance" else None,
         "deadline_slots": L, "service_windows": windows,
         "demand_reference_mbit": reference, "raw_demand_unit": "MBITPERSEC",
         "commodities": len(pairs), "batches": len(rows),
@@ -331,7 +333,8 @@ def main():
     parser.add_argument("--rho", type=float, default=0.8)
     parser.add_argument("--lambda-weight", type=float, default=10.)
     parser.add_argument("--travel-time-mode", choices=("hop", "distance"), default="hop")
-    parser.add_argument("--distance-km-per-slot", type=float)
+    parser.add_argument("--distance-km-per-slot", type=float,
+                        help="km per five-minute slot in distance mode; round half up, minimum 1 slot")
     parser.add_argument("--deadline-slots", type=int)
     parser.add_argument("--demand-reference", type=float, help="normalizer in Mbit")
     parser.add_argument("--list-factors", action="store_true")
