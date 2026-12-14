@@ -16,7 +16,8 @@ import numpy as np
 import torch
 
 from abilene_problem import build_problem, factor_matrix, load_problem
-from rapdhg_cold_start_tv import TVMCNFPDHG
+from rapdhg_cold_start_tv import (
+    TVMCNFPDHG, add_termination_arguments, format_residuals, validate_termination_arguments)
 
 
 def parse_dtype(value: str) -> torch.dtype:
@@ -53,17 +54,9 @@ def parse_args(argv=None):
     parser.add_argument("--dtype", type=parse_dtype, default=torch.float64)
     parser.add_argument("--device", type=torch.device,
                         default=torch.device("cuda:0" if torch.cuda.is_available() else "cpu"))
-    parser.add_argument("--max-iter", type=int, default=100000)
-    parser.add_argument("--tol", type=float, default=1e-2)
-    parser.add_argument("--check-interval", type=int, default=100)
+    add_termination_arguments(parser)
     parser.add_argument("--eta", type=float, default=0.95)
     parser.add_argument("--verbose", action="store_true")
-    residual_group = parser.add_mutually_exclusive_group()
-    residual_group.add_argument("--abs-res", dest="residual_mode", action="store_const",
-                                const="abs", help="use absolute residuals for convergence")
-    residual_group.add_argument("--rel-res", dest="residual_mode", action="store_const",
-                                const="rel", help="use relative residuals for convergence")
-    parser.set_defaults(residual_mode="abs")
     parser.add_argument("--no-compile", dest="compile_step", action="store_false",
                         help="run the PDHG step without torch.compile")
     parser.set_defaults(compile_step=True)
@@ -72,8 +65,7 @@ def parse_args(argv=None):
         parser.error("--problem and --output cannot be used together")
     if args.build_only and (args.problem is not None or args.output is None):
         parser.error("--build-only requires --output and cannot use --problem")
-    if args.max_iter < 1 or args.check_interval < 1 or args.tol <= 0 or args.eta <= 0:
-        parser.error("--max-iter, --check-interval, --tol and --eta must be positive")
+    validate_termination_arguments(parser, args)
     return args
 
 
@@ -107,20 +99,21 @@ def main(argv=None):
           f"factor={metadata.get('factor')} seed={metadata.get('seed')} "
           f"N={data['num_nodes']} M={len(data['edge_src'])} "
           f"Q={len(data['batch_demand'])} H={data['horizon']} "
-          f"dtype={args.dtype} device={args.device} residual_mode={args.residual_mode} "
+          f"dtype={args.dtype} device={args.device} "
+          f"eps_abs={args.eps_abs:g} eps_rel={args.eps_rel:g} "
           f"compiled={args.compile_step} "
           f"pweight_balance=normalized pweight_log_step={solver.weight_update_scaling}")
     if args.compile_step:
         solver.pdhg_step_fn = torch.compile(solver.pdhg_step_fn, dynamic=True)
     x, X, y, _, _, info = solver.pdhg_solve(
-        max_iter=args.max_iter, tol=args.tol, check_interval=args.check_interval,
-        eta=args.eta, verbose=args.verbose, residual_mode=args.residual_mode)
+        max_iter=args.max_iter, check_interval=args.check_interval,
+        eta=args.eta, verbose=args.verbose, eps_abs=args.eps_abs, eps_rel=args.eps_rel)
     delivered = X.sum().item()
     total = solver.d.sum().item()
     print(f"objective={info['objective']:.12g} delivered={delivered:.8g}/{total:.8g} "
           f"delivery_rate={delivered/max(total, 1e-30):.6f} "
           f"iterations={info['iterations']} converged={info['converged']} "
-          f"primal_residual={info['primal']:.3e} dual_residual={info['dual']:.3e}")
+          f"{format_residuals(info)}")
     print(f"solver_time_s={info['solver_time_s']:.6f} "
           f"end_to_end_time_s={perf_counter()-started:.6f}")
 

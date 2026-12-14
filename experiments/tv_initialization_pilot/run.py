@@ -24,8 +24,8 @@ CASES = {
     "germany50": ("germany50_1h/instances/20050215-0000/static-distance-seed=1.npz", 5000),
 }
 METHODS = ("cold", *WARM_INIT_MODES)
-SOLVE = {"tol": 0.01, "check_interval": 100, "eta": 0.95,
-         "residual_mode": "abs", "overrelax_rho": 1.0}
+SOLVE = {"eps_abs": 1e-2, "eps_rel": 1e-7, "check_interval": 100,
+         "eta": 0.95, "overrelax_rho": 1.0}
 INIT = {"batches": 10, "capacity_price_scale": 2.0, "pweight_log_step": 0.05}
 
 

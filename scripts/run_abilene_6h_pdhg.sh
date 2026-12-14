@@ -49,10 +49,11 @@ for spec in "${FACTORS[@]}"; do
         --output "${problem}" --build-only > /dev/null
     fi
     problem_hash="$(sha256sum "${problem}" | cut -d ' ' -f 1)"
+    cmd=("${PYTHON_BIN}" TV-PDHG/cold_start_main.py --problem "${problem}" --device cuda:0
+         --eps-abs "${EPS_ABS:-1e-2}" --eps-rel "${EPS_REL:-1e-7}")
 
     # Warm up the same cold-start solver once; discard all warm-up measurements.
-    if ! "${PYTHON_BIN}" TV-PDHG/cold_start_main.py \
-        --problem "${problem}" --device cuda:0 > /dev/null 2>&1; then
+    if ! "${cmd[@]}" > /dev/null 2>&1; then
       echo "PDHG warm-up failed: ${scenario}, seed=${seed}" >&2
       exit 1
     fi
@@ -63,12 +64,13 @@ for spec in "${FACTORS[@]}"; do
         echo "BEGIN PDHG MEASURED ROUND ${round}/10 | scenario=${scenario} | seed=${seed} | $(date -Iseconds)"
         echo "CONFIG start=${START} factor=${factor} solver=pdhg_cold_start device=cuda:0 warmup_rounds=1"
         echo "CONFIG problem=${problem} sha256=${problem_hash}"
-        echo "CONFIG defaults: dtype=float64 max_iter=100000 tol=1e-2 check_interval=100 eta=0.95 residual_mode=abs compiled_step=true"
-        echo "COMMAND: ${PYTHON_BIN} TV-PDHG/cold_start_main.py --problem ${problem} --device cuda:0"
+        echo "CONFIG defaults: dtype=float64 max_iter=100000 check_interval=100 eta=0.95 compiled_step=true"
+        printf 'COMMAND:'
+        printf ' %q' "${cmd[@]}"
+        printf '\n'
         echo "----------------------------------------------------------------------"
         start_time="$(date +%s%N)"
-        if "${PYTHON_BIN}" TV-PDHG/cold_start_main.py \
-            --problem "${problem}" --device cuda:0; then
+        if "${cmd[@]}"; then
           status=0
         else
           status=$?

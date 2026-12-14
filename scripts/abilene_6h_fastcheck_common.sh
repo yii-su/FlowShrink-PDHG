@@ -18,6 +18,10 @@ activate_fastcheck_env() {
 run_abilene_6h_fastcheck() {
   local solver="$1" round_label="$2" conda_env="${CONDA_ENV_NAME:-$3}" entrypoint="$4"
   shift 4
+  local -a solver_args=("$@")
+  if [[ "$solver" != mosek ]]; then
+    solver_args+=(--eps-abs "${EPS_ABS:-1e-2}" --eps-rel "${EPS_REL:-1e-7}")
+  fi
   local root_dir
   root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
   local start="${START:-20040301-0000}"
@@ -77,7 +81,7 @@ run_abilene_6h_fastcheck() {
     scenario="${scenarios[i]}"
     seed="${seeds[i]}"
     log_file="${log_dir}/${scenario}-seed=${seed}-${log_suffix}.txt"
-    cmd=("${PYTHON_BIN:-python}" -u "${entrypoint}" --problem "${problem}" "$@")
+    cmd=("${PYTHON_BIN:-python}" -u "${entrypoint}" --problem "${problem}" "${solver_args[@]}")
     status=0
     (
       echo "======================================================================"

@@ -11,7 +11,9 @@ from time import perf_counter
 import numpy as np
 import torch
 
-from rapdhg_cold_start_tv import DEFAULT_PWEIGHT_LOG_STEP, TVMCNFPDHG
+from rapdhg_cold_start_tv import (
+    DEFAULT_PWEIGHT_LOG_STEP, TVMCNFPDHG, add_termination_arguments,
+    format_residuals, validate_termination_arguments)
 
 WARM_INIT_MODES = ("original", "price-calibrated", "capacity-repaired")
 
@@ -261,9 +263,7 @@ def main(argv=None):
                         help="scale for overload-based capacity shadow prices")
     parser.add_argument("--warm-init", choices=WARM_INIT_MODES, default="original",
                         help="optionally scale routed flows using final prices and capacity")
-    parser.add_argument("--max-iter", type=int, default=100000)
-    parser.add_argument("--tol", type=float, default=1e-2)
-    parser.add_argument("--check-interval", type=int, default=100)
+    add_termination_arguments(parser)
     parser.add_argument("--eta", type=float, default=0.95)
     parser.add_argument("--pweight-log-step", type=float, default=DEFAULT_PWEIGHT_LOG_STEP,
                         help="log(pweight) step for normalized balancing (0 disables adaptation)")
@@ -275,8 +275,7 @@ def main(argv=None):
     if (args.warm_start_batches < 1 or not isfinite(args.capacity_price_scale)
             or args.capacity_price_scale < 0):
         parser.error("warm-start batches must be positive and price scale finite and nonnegative")
-    if args.max_iter < 1 or args.check_interval < 1 or args.tol <= 0 or args.eta <= 0:
-        parser.error("max-iter, check-interval, tol and eta must be positive")
+    validate_termination_arguments(parser, args)
     if not isfinite(args.pweight_log_step) or args.pweight_log_step < 0:
         parser.error("pweight-log-step must be finite and nonnegative")
 
@@ -297,6 +296,7 @@ def main(argv=None):
           f"N={data['num_nodes']} M={len(data['edge_src'])} "
           f"Q={len(data['batch_demand'])} H={data['horizon']} "
           f"dtype={args.dtype} device={args.device} warm_start_batches={args.warm_start_batches} "
+          f"eps_abs={args.eps_abs:g} eps_rel={args.eps_rel:g} "
           f"pweight_balance=normalized pweight_log_step={args.pweight_log_step}",
           flush=args.verbose)
     if not args.no_compile:
@@ -305,14 +305,15 @@ def main(argv=None):
     print("Warm start: " + " ".join(
         f"{key}={value}" for key, value in solver.warm_start_info.items()), flush=args.verbose)
     _, X, _, _, _, info = solver.pdhg_solve(
-        initials=initials, max_iter=args.max_iter, tol=args.tol,
-        check_interval=args.check_interval, eta=args.eta, verbose=args.verbose)
+        initials=initials, max_iter=args.max_iter,
+        check_interval=args.check_interval, eta=args.eta, verbose=args.verbose,
+        eps_abs=args.eps_abs, eps_rel=args.eps_rel)
     delivered = X.sum().item()
     total = solver.d.sum().item()
     print(f"objective={info['objective']:.12g} delivered={delivered:.8g}/{total:.8g} "
           f"delivery_rate={delivered/max(total, 1e-30):.6f} "
           f"iterations={info['iterations']} converged={info['converged']} "
-          f"primal_residual={info['primal']:.3e} dual_residual={info['dual']:.3e} "
+          f"{format_residuals(info)} "
           f"capacity_violation_max={info['capacity_violation']:.3e}")
     print(f"solver_time_s={info['solver_time_s']:.6f} "
           f"end_to_end_time_s={perf_counter()-started:.6f}")

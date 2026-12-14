@@ -19,51 +19,10 @@ def _sync(model):
 
 
 def metrics(model, state, eps_abs, eps_rel, control=False):
-    """MPAX's unscaled infinity-norm stopping test for this boxed QP.
-
-    The gap uses the expanded QP objective without its constant, as in MPAX.
-    State stays inside the simple bounds by projection and convex averaging.
-    """
-    x, X, y, nu, lam = state
-    bal = model._balance(x, X, y)
-    cap = model._capacity(x)
-    cap_max = (cap - model.c).clamp_min(0).amax()
-    bal_max = bal.abs().amax()
-    rp = torch.maximum(bal_max, cap_max)
-    kx = nu[model.x_dst_state] - nu[model.x_src_state] + model._capacity_transpose(lam)
-    kX, ky = nu[model.source_state], -nu[model.y_state]
-    qX = 2 * model.W * X
-    cX = -2 * model.W * model.d
-    gx, gX = model.p + kx, cX + qX + kX
-    rd = torch.maximum(gx.clamp_max(0).abs().amax(), ky.clamp_max(0).abs().amax())
-    rp_scale = torch.stack((model.c.amax(), cap.abs().amax(), bal_max)).amax()
-    rd_scale = torch.stack((model.p.abs().amax(), cX.abs().amax(), qX.abs().amax(),
-                            kx.abs().amax(), kX.abs().amax(), ky.abs().amax())).amax()
-    quad = torch.dot(model.W, X.square())
-    primal = torch.dot(model.p, x) + quad + torch.dot(cX, X)
-    dual = -torch.dot(model.c, lam) - quad + torch.dot(model.d, gX.clamp_max(0))
-    gap = (primal - dual).abs()
-    gap_scale = torch.maximum(primal.abs(), dual.abs())
-    offset = eps_abs / eps_rel
+    result = model.convergence_metrics(state, eps_abs, eps_rel, control=control)
+    x, X, y, _, _ = state
     delivered = torch.zeros_like(X).index_add_(0, model.y_q, y)
-    result = {
-        "rp_inf": rp, "rd_inf": rd, "gap_abs": gap,
-        "rp_rel": rp / (offset + rp_scale),
-        "rd_rel": rd / (offset + rd_scale),
-        "gap_rel": gap / (offset + gap_scale),
-        "balance_max": bal_max, "capacity_max": cap_max,
-        "identity_max": (X - delivered).abs().amax(),
-        "objective": primal + torch.dot(model.W, model.d.square()),
-    }
-    if control:
-        # Projected stationarity also detects complementarity at the box bounds.
-        sx = torch.minimum(gx, x / model.tx0)
-        sX = gX.maximum((X - model.d) / model.tX0).minimum(X / model.tX0)
-        sy = torch.minimum(ky, y / model.ty0)
-        result["control_p"] = rp / (1 + rp_scale)
-        result["control_d"] = torch.stack(
-            (sx.abs().amax(), sX.abs().amax(), sy.abs().amax())).amax() / (1 + rd_scale)
-        result["control_gap"] = gap / (1 + gap_scale)
+    result.update(identity_max=(X - delivered).abs().amax(), objective=model.objective(x, X))
     return result
 
 

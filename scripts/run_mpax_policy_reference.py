@@ -10,7 +10,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "TV-MPAX"))
-from tv_mcnf_mpax_solver import TVMCNFMPAXSolver
+from tv_mcnf_mpax_solver import TVMCNFMPAXSolver, checked_ra_pdhg
 
 
 def main():
@@ -27,25 +27,6 @@ def main():
     jax.config.update("jax_platform_name", args.device)
     from mpax import create_qp, raPDHG, __version__
     from mpax.utils import TerminationStatus
-    from mpax.restart import run_restart_scheme
-    from mpax.termination import check_termination_criteria
-
-    class CheckedRaPDHG(raPDHG):
-        def main_iteration_update(self, state, restart_info, _, scaled, cache, ci):
-            stop, status, ci = check_termination_criteria(
-                scaled, state, self._termination_criteria, cache, state.numerical_error,
-                1., self.optimality_norm, average=True,
-                infeasibility_detection=self.infeasibility_detection)
-
-            def advance():
-                restarted, info = run_restart_scheme(
-                    scaled.scaled_qp, state, restart_info, self._restart_params,
-                    self.optimality_norm)
-                return self.take_multiple_steps(restarted, scaled.scaled_qp), info
-
-            state, restart_info = jax.lax.cond(stop, lambda: (state, restart_info), advance)
-            state.termination_status = status
-            return state, restart_info, stop, scaled, cache, ci
 
     eps_abs, eps_rel = .01, 1e-7
     solver = TVMCNFMPAXSolver(eps_abs=eps_abs, eps_rel=eps_rel)
@@ -56,7 +37,7 @@ def main():
     qp = create_qp(Q, c, A, b, G, h, lower, upper, use_sparse_matrix=True)
     jax.block_until_ready(qp.right_hand_side)
     initialized = perf_counter()
-    cls = CheckedRaPDHG if args.checked_output else raPDHG
+    cls = checked_ra_pdhg() if args.checked_output else raPDHG
     model = cls(eps_abs=eps_abs, eps_rel=eps_rel, iteration_limit=args.max_iter,
                    verbose=True, jit=True, warm_start=False)
     result = model.optimize(qp)
@@ -89,7 +70,7 @@ def main():
     identity = inf(z[meta["X_start"]:meta["y_start"]] - delivered)
     row = dict(policy="mpax", problem=str(args.problem), version=__version__,
                checked_output=args.checked_output, device=str(jax.devices()[0]), eps_abs=eps_abs, eps_rel=eps_rel,
-               variables=meta["variable_count"], iterations=int(result.iteration_count) + int(args.checked_output),
+               variables=meta["variable_count"], iterations=int(result.iteration_count),
                status=TerminationStatus(int(result.termination_status)).name,
                converged=max(rp_rel, rd_rel, gap_rel) < eps_rel,
                build_s=initialized-start, solver_s=finished-initialized,

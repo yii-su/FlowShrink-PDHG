@@ -42,10 +42,13 @@ run_sndlib_fastcheck() {
       entrypoint=TV-MPAX/main.py
       export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
       export XLA_PYTHON_CLIENT_PREALLOCATE="${XLA_PYTHON_CLIENT_PREALLOCATE:-false}"
-      solver_args=(--device gpu --eps-abs "${EPS_ABS:-1e-2}" --eps-rel "${EPS_REL:-1e-7}" --verbose)
+      solver_args=(--device gpu --verbose)
       ;;
     *) printf 'Unknown solver: %s\n' "$solver" >&2; return 2 ;;
   esac
+  if [[ "$solver" != mosek ]]; then
+    solver_args+=(--eps-abs "${EPS_ABS:-1e-2}" --eps-rel "${EPS_REL:-1e-7}")
+  fi
   env_name="${CONDA_ENV_NAME:-$env_name}"
 
   local root_dir start="${START:-$default_start}"

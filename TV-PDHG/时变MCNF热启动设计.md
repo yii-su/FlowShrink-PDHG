@@ -106,7 +106,7 @@ python TV-PDHG/rapdhg_warm_start_tv.py \
 
 ## 第一版冷启动/热启动 fastcheck 结果（pweight log step=0.05）
 
-以下快检使用旧版的绝对残差比调权。新版冷、热启动统一用归一化的可行性残差与投影平稳性残差之比调权，沿用原调权阈值和 log 步幅。停止和外推重置仍用原有残差。对照结果见 [Abilene 策略试验](../experiments/abilene_6h/policy_pilot/README.md)。
+以下历史快检使用旧版的绝对残差比调权和二范数停止判据。当前冷、热启动用归一化可行性与投影平稳性残差之比调权，外推重置仍用原二范数残差。停机与 MPAX 使用相同的混合容差，三项均须达标：原始和对偶的无穷范数残差及原对偶目标差。三个命令行入口默认 `--eps-abs 1e-2 --eps-rel 1e-7`，快检脚本可用 `EPS_ABS`、`EPS_REL` 同步覆盖。新版与历史快检的迭代次数对应不同精度口径。早期对齐结果见 [Abilene 策略试验](../experiments/abilene_6h/policy_pilot/README.md)。
 
 ### 实验设置与求解成功数
 

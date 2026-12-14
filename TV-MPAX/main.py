@@ -10,12 +10,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from math import isfinite
 from pathlib import Path
 from time import perf_counter
 
 import numpy as np
 
-from tv_mcnf_mpax_solver import TVMCNFMPAXSolver
+from tv_mcnf_mpax_solver import DEFAULT_EPS_ABS, DEFAULT_EPS_REL, TVMCNFMPAXSolver
 
 
 def parse_args(argv=None):
@@ -25,19 +26,19 @@ def parse_args(argv=None):
                         help="shared TV-MCNF NPZ produced by TV-PDHG/abilene_problem.py")
     parser.add_argument("--device", choices=("gpu", "cpu"), default="gpu",
                         help="JAX backend; GPU is the default for MPAX")
-    parser.add_argument("--eps-abs", type=float, default=1e-2,
-                        help="MPAX absolute termination tolerance")
-    parser.add_argument("--eps-rel", type=float, default=1e-4,
-                        help="MPAX relative termination tolerance")
-    parser.add_argument("--iteration-limit", type=int, default=2_147_483_647)
+    parser.add_argument("--eps-abs", type=float, default=DEFAULT_EPS_ABS,
+                        help="absolute part of the MPAX mixed tolerance")
+    parser.add_argument("--eps-rel", type=float, default=DEFAULT_EPS_REL,
+                        help="relative part of the MPAX mixed tolerance")
+    parser.add_argument("--iteration-limit", "--max-iter", type=int, default=2_147_483_647)
     parser.add_argument("--check-tol", type=float, default=1e-2,
-                        help="maximum accepted primal feasibility error")
+                        help=argparse.SUPPRESS)
     parser.add_argument("--verbose", action="store_true", help="show MPAX iteration log")
     parser.add_argument("--no-jit", dest="jit", action="store_false",
                         help="disable MPAX JIT compilation")
     parser.set_defaults(jit=True)
     args = parser.parse_args(argv)
-    if args.eps_abs <= 0 or args.eps_rel <= 0 or args.iteration_limit <= 0:
+    if not all(isfinite(v) and v > 0 for v in (args.eps_abs, args.eps_rel)) or args.iteration_limit <= 0:
         parser.error("solver tolerances and --iteration-limit must be positive")
     if args.check_tol <= 0:
         parser.error("--check-tol must be positive")
@@ -68,8 +69,7 @@ def main(argv=None):
         raise SystemExit(f"JAX {args.device} backend is unavailable: {exc}") from exc
     print(f"JAX backend={args.device} devices={devices}", flush=True)
     print(f"MPAX settings: jit={args.jit} warm_start=False eps_abs={args.eps_abs:g} "
-          f"eps_rel={args.eps_rel:g} iteration_limit={args.iteration_limit} "
-          f"check_tol={args.check_tol:g}", flush=True)
+          f"eps_rel={args.eps_rel:g} iteration_limit={args.iteration_limit}", flush=True)
 
     metadata = {}
     if "metadata_json" in data:
@@ -96,19 +96,19 @@ def main(argv=None):
     print(f"MPAX status={status} iterations={mpax_result.iteration_count} "
           f"solver_time_s={result['runtime']:.6f} "
           f"primal_residual={mpax_result.primal_residual_norm:.3e} "
-          f"dual_residual={mpax_result.dual_residual_norm:.3e}")
+          f"dual_residual={mpax_result.dual_residual_norm:.3e} "
+          f"relative_primal_residual={mpax_result.relative_primal_residual_norm:.3e} "
+          f"relative_dual_residual={mpax_result.relative_dual_residual_norm:.3e} "
+          f"absolute_gap={mpax_result.absolute_optimality_gap:.3e} "
+          f"relative_gap={mpax_result.relative_optimality_gap:.3e}")
     print(f"objective={check['objective']:.12g} delivered={delivered:.8g}/"
           f"{total_demand:.8g} delivery_rate={delivered/max(total_demand, 1e-30):.6f}")
     print("Feasibility: " + " ".join(
         f"{key}={check[key]:.3e}" for key in
         ("balance_max", "capacity_violation_max", "delivery_identity_max",
          "bounds_violation_max")))
-    # errors = [check[key] for key in
-    #           ("balance_max", "capacity_violation_max", "delivery_identity_max",
-    #            "bounds_violation_max")]
-    passed = status == "OPTIMAL" #and all(error <= args.check_tol for error in errors)
-    print(f"Correctness check: {'PASS' if passed else 'FAIL'} ")
-          #f"(tolerance={args.check_tol:g})")
+    passed = status == "OPTIMAL"
+    print(f"Correctness check: {'PASS' if passed else 'FAIL'}")
     print(f"end_to_end_time_s={perf_counter() - started:.6f}")
     if not passed:
         raise SystemExit(1)

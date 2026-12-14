@@ -67,7 +67,7 @@ CUDA_VISIBLE_DEVICES=0 conda run --no-capture-output -n mpax_env python -u TV-MP
 - 13+2个场景组合
 - mosek参考解，PDHG冷启动、热启动各运行1轮
 - 随机种子seed选择3个：{1,2,3}
-- 其他参数采用默认值
+- PDHG 冷、热启动与 MPAX 共用 `--eps-abs 1e-2 --eps-rel 1e-7`，要求原始和对偶的无穷范数残差及原对偶目标差同时达标。三种快检脚本均可用 `EPS_ABS`、`EPS_REL` 覆盖容差。
 - distance785 日志存放到 `experiments/abilene_6h/distance785/`，可用 `OUT_DIR` 指定日志目录。开启 `--verbose` 收集并展示求解进度。文件命名方式：场景-种子-求解器-fastcheck.txt。MOSEK 参考解的文件名省略 fastcheck
     - 例：Cost-P10-A10-seed=2-pdhg_cold_start-fastcheck.txt
     - Static-Ref-seed=3-pdhg_warm_start-fastcheck.txt
@@ -82,7 +82,7 @@ CUDA_VISIBLE_DEVICES=0 conda run --no-capture-output -n mpax_env python -u TV-MP
 - 运行conda环境：mpax_env
 - 13+2个场景组合只运行1轮
 - 随机种子seed选择3个：{1,2,3}
-- 开启MPAX的jit功能，以获得最佳性能；设置绝对残差tol=1e-2，相对残差tol=1e-7。其他参数采用默认值。关闭MPAX自身的warm start（它依赖前序解的结果，本质属于perturbation热启动）
+- MPAX 启用 JIT，关闭自身的 warm start，沿用与 PDHG 相同的混合容差。
 - distance785 日志存放到 `experiments/abilene_6h/distance785/`，可用 `OUT_DIR` 指定日志目录。开启 `--verbose`，在终端显示迭代进度并同步写入日志。文件命名方式：场景-种子-求解器-fastcheck.txt
     - 例：Static-Ref-seed=3-mpax-fastcheck.txt
 - 实验log文件在一轮运行前后加入明显的delimiter，写明本轮运行的参数设置

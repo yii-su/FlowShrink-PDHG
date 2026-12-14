@@ -162,14 +162,14 @@ def _objective(data: dict, x_keys: list[tuple[int, int, int]], x: np.ndarray,
                  + np.dot(edge_cost, x))
 
 
-def solve_pdhg(data: dict, max_iter: int, tol: float, device: str) -> dict:
+def solve_pdhg(data: dict, max_iter: int, eps_abs: float, eps_rel: float, device: str) -> dict:
     import torch
     from rapdhg_cold_start_tv import TVMCNFPDHG
 
     solver = TVMCNFPDHG(dtype=torch.float64, device=device)
     solver.create_data_from_problem(data)
     x, X, y, _, _, info = solver.pdhg_solve(
-        max_iter=max_iter, tol=tol, check_interval=100, verbose=False)
+        max_iter=max_iter, eps_abs=eps_abs, eps_rel=eps_rel, verbose=False)
     return {
         "objective": info["objective"],
         "x": x.cpu().numpy(),
@@ -186,8 +186,10 @@ def main() -> None:
     parser.add_argument("--solver", choices=("mosek", "pdhg", "both"), default="mosek")
     parser.add_argument("--problem", type=Path, required=True,
                         help="problem NPZ produced by abilene_problem.py")
-    parser.add_argument("--max-iter", type=int, default=20000)
-    parser.add_argument("--tol", type=float, default=1e-6)
+    parser.add_argument("--iteration-limit", "--max-iter", dest="max_iter",
+                        type=int, default=20000)
+    parser.add_argument("--eps-abs", type=float, default=1e-2, help="PDHG absolute tolerance")
+    parser.add_argument("--eps-rel", type=float, default=1e-7, help="PDHG relative tolerance")
     parser.add_argument("--check-tol", type=float, default=1e-5)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--verbose", action="store_true", help="show MOSEK log")
@@ -212,7 +214,7 @@ def main() -> None:
             parser.exit(2, f"{exc}\n")
     if args.solver in ("pdhg", "both"):
         run_started = perf_counter()
-        results["PDHG"] = solve_pdhg(data, args.max_iter, args.tol, args.device)
+        results["PDHG"] = solve_pdhg(data, args.max_iter, args.eps_abs, args.eps_rel, args.device)
         results["PDHG"]["wall_time"] = perf_counter() - run_started
 
     for name, result in results.items():

@@ -2,18 +2,55 @@
 from __future__ import annotations
 
 from time import perf_counter
+from math import isfinite
 
 import numpy as np
 import scipy.sparse as sp
 
 
+DEFAULT_EPS_ABS = 1e-2
+DEFAULT_EPS_REL = 1e-7
+
+
+def checked_ra_pdhg():
+    """Make raPDHG return the average that was tested for termination."""
+    import jax
+    from mpax import raPDHG
+    from mpax.restart import run_restart_scheme
+    from mpax.termination import check_termination_criteria
+
+    class CheckedRaPDHG(raPDHG):
+        def main_iteration_update(self, state, restart_info, _, scaled, cache, ci):
+            stop, status, ci = check_termination_criteria(
+                scaled, state, self._termination_criteria, cache, state.numerical_error,
+                1., self.optimality_norm, average=True,
+                infeasibility_detection=self.infeasibility_detection)
+
+            def advance():
+                restarted, info = run_restart_scheme(
+                    scaled.scaled_qp, state, restart_info, self._restart_params,
+                    self.optimality_norm)
+                return self.take_multiple_steps(restarted, scaled.scaled_qp), info
+
+            state, restart_info = jax.lax.cond(stop, lambda: (state, restart_info), advance)
+            state.termination_status = status
+            return state, restart_info, stop, scaled, cache, ci
+
+        def optimize(self, *args, **kwargs):
+            result = super().optimize(*args, **kwargs)
+            # The upstream result subtracts one from the actual step count.
+            return result._replace(iteration_count=result.iteration_count + 1)
+
+    return CheckedRaPDHG
+
+
 class TVMCNFMPAXSolver:
     """Assemble and solve TV-MCNF as a sparse convex quadratic program."""
 
-    def __init__(self, eps_abs: float = 1e-2, eps_rel: float = 1e-4,
+    def __init__(self, eps_abs: float = DEFAULT_EPS_ABS, eps_rel: float = DEFAULT_EPS_REL,
                  iteration_limit: int = 2_147_483_647, verbose: bool = True,
                  jit: bool = True):
-        if eps_abs <= 0 or eps_rel <= 0 or iteration_limit <= 0:
+        if not all(isfinite(v) and v > 0 for v in (eps_abs, eps_rel)) or iteration_limit <= 0:
             raise ValueError("solver tolerances and iteration_limit must be positive")
         self.eps_abs = float(eps_abs)
         self.eps_rel = float(eps_rel)
@@ -242,7 +279,7 @@ class TVMCNFMPAXSolver:
     def solve(self, data: dict) -> dict:
         """Assemble and solve a problem with MPAX on the active JAX device."""
         import jax
-        from mpax import create_qp, raPDHG
+        from mpax import create_qp
 
         jax.config.update("jax_enable_x64", True)
         Q, c, A, b, G, h, lower, upper, meta = self.build_qp(data)
@@ -252,10 +289,10 @@ class TVMCNFMPAXSolver:
               f"balance_rows={meta['equality_count']:,} "
               f"capacity_rows={G.shape[0]:,} nnz={A.nnz + G.nnz:,}", flush=True)
         qp = create_qp(Q, c, A, b, G, h, lower, upper, use_sparse_matrix=True)
-        solver = raPDHG(eps_abs=self.eps_abs, eps_rel=self.eps_rel,
-                        iteration_limit=self.iteration_limit,
-                        verbose=self.verbose, jit=self.jit, unroll=not self.jit,
-                        warm_start=False)
+        solver = checked_ra_pdhg()(
+            eps_abs=self.eps_abs, eps_rel=self.eps_rel,
+            iteration_limit=self.iteration_limit, verbose=self.verbose,
+            jit=self.jit, unroll=not self.jit, warm_start=False)
         started = perf_counter()
         result = solver.optimize(qp)
         runtime = perf_counter() - started
