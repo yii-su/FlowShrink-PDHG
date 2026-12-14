@@ -106,6 +106,8 @@ python TV-PDHG/rapdhg_warm_start_tv.py \
 
 ## 第一版冷启动/热启动 fastcheck 结果（pweight log step=0.05）
 
+以下快检使用旧版的绝对残差比调权。新版冷、热启动统一用归一化的可行性残差与投影平稳性残差之比调权，沿用原调权阈值和 log 步幅。停止和外推重置仍用原有残差。对照结果见 [Abilene 策略试验](../experiments/abilene_6h/policy_pilot/README.md)。
+
 ### 实验设置与求解成功数
 
 统计 2026-12-08 的 `experiments/abilene_6h/*-pdhg_{cold,warm}_start-fastcheck.txt`，共 15 个场景 × 3 个 seed（1、2、3），冷启动和热启动各 45 次。每对日志使用同一个 NPZ problem，均在 `cuda:0` 上采用 float64 和 `torch.compile`，每个 case 测量一次（无 warm-up）。PDHG 参数为 `eta=0.95`、`pweight_log_step=0.05`、`max_iter=100000`、`check_interval=100`、绝对残差阈值 `tol=1e-2`。热启动参数为 `warm_start_batches=10`、`capacity_price_scale=2.0`。

@@ -13,6 +13,8 @@ import torch
 
 from rapdhg_cold_start_tv import DEFAULT_PWEIGHT_LOG_STEP, TVMCNFPDHG
 
+WARM_INIT_MODES = ("original", "price-calibrated", "capacity-repaired")
+
 
 class TVMCNFWarmStartPDHG(TVMCNFPDHG):
     """TV-MCNF PDHG initialized by congestion-aware time-expanded routing."""
@@ -137,11 +139,29 @@ class TVMCNFWarmStartPDHG(TVMCNFPDHG):
         y.index_add_(0, y_index, delivered)
         return delivered
 
+    def _capacity_repair_scale(self, x):
+        """Per-batch minimum c/load across all occupied slots of its routes."""
+        load = self._capacity(x)
+        ratio = torch.where(load > self.c, self.c / load, 1.0)
+        scale = torch.ones_like(self.d)
+        used = x.nonzero(as_tuple=True)[0]
+        if used.numel():
+            t, e = self.x_t[used], self.x_e[used]
+            duration = self.x_tau[used]
+            limit = torch.ones_like(x[used])
+            for offset in range(int(duration.max().item())):
+                slot = (t + offset).clamp_max(self.H - 1)
+                limit = limit.minimum(torch.where(offset < duration, ratio[slot * self.M + e], 1.0))
+            scale.scatter_reduce_(0, self.x_q[used], limit, reduce="amin")
+        return scale
+
     @torch.no_grad()
-    def make_initials(self):
+    def make_initials(self, mode="original"):
         """Construct x, X, y and the flow balance and capacity multipliers."""
         if not self._ready:
             raise RuntimeError("call create_data_from_arrays first")
+        if mode not in WARM_INIT_MODES:
+            raise ValueError(f"unknown warm initialization: {mode}")
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
         started = perf_counter()
@@ -176,6 +196,22 @@ class TVMCNFWarmStartPDHG(TVMCNFPDHG):
 
         potential = self._time_potentials(
             self.p + self._capacity_transpose(price), by_slot)
+        original_delivery = X.sum()
+        if mode != "original":
+            # Only reduce deliveries, keeping the routed mix and conservation.
+            target_final = (self.d - potential[self.source_state] / (2 * self.W)).clamp_min(0)
+            scale = torch.where(X > 0, target_final / X, 1.0).clamp_max(1)
+            x.mul_(scale[self.x_q])
+            X.mul_(scale)
+            y.mul_(scale[self.y_q])
+        calibrated_delivery = X.sum()
+        if mode == "capacity-repaired":
+            scale = self._capacity_repair_scale(x)
+            x.mul_(scale[self.x_q])
+            X.mul_(scale)
+            y.mul_(scale[self.y_q])
+        if mode != "original":
+            load = self._capacity(x)
         # A zero potential on a dead end can make an incoming arc look cheap.
         # The largest finite potential of the batch preserves nonnegative
         # reduced costs on the routing graph.
@@ -190,8 +226,10 @@ class TVMCNFWarmStartPDHG(TVMCNFPDHG):
             active.sum(), (routed > 0).sum(), routed.sum(), X.sum(),
             (load - self.c).clamp_min(0).max(), price.max(),
             disconnected.sum(), (~active & ~disconnected).sum(),
+            original_delivery, calibrated_delivery, (X > 0).sum(),
         )).tolist()
         self.warm_start_info = {
+            "initialization_mode": mode,
             "initialization_time_s": perf_counter() - started,
             "batches": self.warm_start_batches,
             "deadline_feasible_batches": int(diagnostics[0]),
@@ -203,6 +241,9 @@ class TVMCNFWarmStartPDHG(TVMCNFPDHG):
             "initial_capacity_price_max": diagnostics[5],
             "topologically_unreachable_batches": int(diagnostics[6]),
             "deadline_exceeded_batches": int(diagnostics[7]),
+            "original_routed_flow": diagnostics[8],
+            "price_calibrated_flow": diagnostics[9],
+            "positive_dispatch_batches": int(diagnostics[10]),
         }
         return x, X, y, nu.flatten(), price
 
@@ -218,12 +259,14 @@ def main(argv=None):
                         help="number of congestion-price routing rounds")
     parser.add_argument("--capacity-price-scale", type=float, default=2.0,
                         help="scale for overload-based capacity shadow prices")
+    parser.add_argument("--warm-init", choices=WARM_INIT_MODES, default="original",
+                        help="optionally scale routed flows using final prices and capacity")
     parser.add_argument("--max-iter", type=int, default=100000)
     parser.add_argument("--tol", type=float, default=1e-2)
     parser.add_argument("--check-interval", type=int, default=100)
     parser.add_argument("--eta", type=float, default=0.95)
     parser.add_argument("--pweight-log-step", type=float, default=DEFAULT_PWEIGHT_LOG_STEP,
-                        help="step size for changes to log(pweight), with 0 disabling adaptation")
+                        help="log(pweight) step for normalized balancing (0 disables adaptation)")
     parser.add_argument("--verbose", action="store_true",
                         help="print iteration progress at each residual check")
     parser.add_argument("--no-compile", action="store_true",
@@ -254,11 +297,11 @@ def main(argv=None):
           f"N={data['num_nodes']} M={len(data['edge_src'])} "
           f"Q={len(data['batch_demand'])} H={data['horizon']} "
           f"dtype={args.dtype} device={args.device} warm_start_batches={args.warm_start_batches} "
-          f"pweight_log_step={args.pweight_log_step}",
+          f"pweight_balance=normalized pweight_log_step={args.pweight_log_step}",
           flush=args.verbose)
     if not args.no_compile:
         solver.pdhg_step_fn = torch.compile(solver.pdhg_step_fn, dynamic=True)
-    initials = solver.make_initials()
+    initials = solver.make_initials(args.warm_init)
     print("Warm start: " + " ".join(
         f"{key}={value}" for key, value in solver.warm_start_info.items()), flush=args.verbose)
     _, X, _, _, _, info = solver.pdhg_solve(

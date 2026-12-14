@@ -212,6 +212,76 @@ class TVMCNFPDHG:
         self.snu0 = 1.0 / rows.clamp_min(1.0)
         self.slam0 = 1.0 / self._capacity(one).clamp_min(1.0)
         self.p_norm = torch.linalg.vector_norm(self.p)
+        self.linear_X = -2 * self.W * self.d
+        self.cost_scale_inf = torch.maximum(self.p.abs().amax(), self.linear_X.abs().amax())
+        self.cap_scale_inf = self.c.amax()
+
+        # Keep two fixed demand quantile groups for verbose diagnostics.  The
+        # masks are batch-sized (rather than flow-sized), so they add little
+        # memory even for the large TEN instances.  The P90--P99 group and the
+        # P99+ group make it possible to see whether large demands dominate a
+        # residual without changing the solver updates.
+        q90, q99 = torch.quantile(self.d, torch.tensor(
+            (0.90, 0.99), device=self.device, dtype=self.dtype))
+        self.large_demand_masks = (
+            (self.d >= q90) & (self.d < q99),
+            self.d >= q99,
+        )
+        self.large_demand_quantiles = (q90, q99)
+
+    def _demand_group_indices(self):
+        return tuple(mask.nonzero(as_tuple=True)[0] for mask in self.large_demand_masks)
+
+    def demand_group_metadata(self, groups=None):
+        """Groups use original demand; ties at P99 belong to P99+."""
+        if groups is None:
+            groups = self._demand_group_indices()
+        p90, p99 = torch.stack(self.large_demand_quantiles).tolist()
+        return {
+            "p90_p99": {"lower_inclusive": p90, "upper_exclusive": p99,
+                        "count": groups[0].numel()},
+            "p99_plus": {"lower_inclusive": p99, "upper_exclusive": None,
+                         "count": groups[1].numel()},
+        }
+
+    def _batch_residual_details(self, groups, balance, rx, rX, ry, X, y):
+        flow_q = torch.linalg.vector_norm(balance.view(self.Q, -1), dim=1)
+        dual_sq_q = torch.zeros_like(self.d).index_add_(0, self.x_q, rx.square())
+        dual_sq_q.add_(rX.square()).index_add_(0, self.y_q, ry.square())
+        delivered_q = torch.zeros_like(self.d).index_add_(0, self.y_q, y)
+        details = {}
+        for label, ids in zip(("p90_p99", "p99_plus"), groups):
+            sent, delivered = X[ids], delivered_q[ids]
+            details.update({
+                f"large_{label}_flow_abs": torch.linalg.vector_norm(flow_q[ids]),
+                f"large_{label}_dual_abs": dual_sq_q[ids].sum().sqrt(),
+                f"large_{label}_dual_X_abs": torch.linalg.vector_norm(rX[ids]),
+                f"large_{label}_dispatch_delivery_gap_abs":
+                    torch.linalg.vector_norm(sent - delivered),
+                f"large_{label}_dispatched": sent.sum(),
+                f"large_{label}_delivered": delivered.sum(),
+                f"large_{label}_demand": self.d[ids].sum(),
+            })
+        return details
+
+    def _weight_balance_ratio(self, x, X, y, nu, cap_dual_x, balance, load, cap_violation_max):
+        """Compare normalized feasibility and projected stationarity at the current point."""
+        balance_inf = balance.abs().amax()
+        primal_scale = torch.stack((self.cap_scale_inf, load.abs().amax(), balance_inf)).amax()
+        primal = torch.maximum(balance_inf, cap_violation_max) / (1 + primal_scale)
+
+        kx = nu[self.x_dst_state] - nu[self.x_src_state] + cap_dual_x
+        kX, ky = nu[self.source_state], -nu[self.y_state]
+        qX = 2 * self.W * X
+        dual_scale = torch.stack((self.cost_scale_inf, qX.abs().amax(),
+                                  kx.abs().amax(), kX.abs().amax(), ky.abs().amax())).amax()
+        # A stationary point can have a nonzero gradient on an active bound.
+        sx = torch.minimum(self.p + kx, x / self.tx0).abs().amax()
+        sX = (self.linear_X + qX + kX).maximum((X - self.d) / self.tX0)
+        sX = sX.minimum(X / self.tX0).abs().amax()
+        sy = torch.minimum(ky, y / self.ty0).abs().amax()
+        dual = torch.stack((sx, sX, sy)).amax() / (1 + dual_scale)
+        return primal / dual.clamp_min(1e-12)
 
     def make_initials(self):
         if not self._ready:
@@ -243,8 +313,9 @@ class TVMCNFPDHG:
 
     @torch.no_grad()
     def pdhg_solve(self, initials=None, max_iter=100000, tol=1e-2, check_interval=100,
-                   eta=0.95, verbose=True, overrelax_rho=1.0, residual_mode="abs"):
-        """Solve and return ``x, X, y, nu, lambda, info``."""
+                   eta=0.95, verbose=True, overrelax_rho=1.0, residual_mode="abs",
+                   checkpoint_callback=None):
+        """Solve; optionally pass a scalar diagnostic record to the callback at each check."""
         if not self._ready:
             raise RuntimeError("call create_data_from_arrays first")
         if residual_mode not in {"rel", "abs"}:
@@ -264,6 +335,11 @@ class TVMCNFPDHG:
         one = torch.ones_like(pweight)
         converged = False
         last = None
+        last_detail = None
+        track_details = verbose or checkpoint_callback is not None
+        groups = self._demand_group_indices() if track_details else None
+        if verbose:
+            print("DemandGroups " + json.dumps(self.demand_group_metadata(groups)), flush=True)
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
         solve_started = perf_counter()
@@ -277,8 +353,9 @@ class TVMCNFPDHG:
                 cap_new = self._capacity(x_new)
                 cap_slack = cap_new - self.c
                 cap_violation = cap_slack.clamp_min(0)
-                rp_abs = torch.sqrt(torch.dot(bal_new, bal_new)
-                                    + torch.dot(cap_violation, cap_violation))
+                rp_flow_sq = torch.dot(bal_new, bal_new)
+                rp_capacity_sq = torch.dot(cap_violation, cap_violation)
+                rp_abs = torch.sqrt(rp_flow_sq + rp_capacity_sq)
                 dnu, dlam = nu_new - nu, lam_new - lam
                 ktx = (dnu[self.x_dst_state] - dnu[self.x_src_state]
                        + self._capacity_transpose(dlam))
@@ -290,15 +367,30 @@ class TVMCNFPDHG:
                 rX.div_(tau * self.tX0).add_(ktX)
                 ry = y_new - y
                 ry.div_(tau * self.ty0).add_(kty)
-                rd_abs = torch.sqrt(torch.dot(rx, rx) + torch.dot(rX, rX)
-                                    + torch.dot(ry, ry))
+                rd_x_abs = torch.linalg.vector_norm(rx)
+                rd_X_abs = torch.linalg.vector_norm(rX)
+                rd_y_abs = torch.linalg.vector_norm(ry)
+                rd_abs = torch.sqrt(rd_x_abs.square() + rd_X_abs.square()
+                                    + rd_y_abs.square())
+                if track_details:
+                    detail = {
+                        "rp_flow_abs": rp_flow_sq.sqrt(),
+                        "rp_capacity_abs": rp_capacity_sq.sqrt(),
+                        "rd_x_abs": rd_x_abs,
+                        "rd_X_abs": rd_X_abs,
+                        "rd_y_abs": rd_y_abs,
+                    }
+                    detail.update(self._batch_residual_details(
+                        groups, bal_new, rx, rX, ry, X_new, y_new))
+                del rx, rX, ry, ktx, ktX, kty
+                cap_dual_x = None
                 if residual_mode == "abs":
                     rp, rd = rp_abs, rd_abs
                 else:
                     rp_scale = (torch.linalg.vector_norm(bal_new)
                                 + torch.linalg.vector_norm(cap_new)).clamp_min(1)
-                    rd_scale = (self.p_norm + torch.linalg.vector_norm(
-                        self._capacity_transpose(lam_new))).clamp_min(1)
+                    cap_dual_x = self._capacity_transpose(lam_new)
+                    rd_scale = (self.p_norm + torch.linalg.vector_norm(cap_dual_x)).clamp_min(1)
                     rp, rd = rp_abs / rp_scale, rd_abs / rd_scale
                 cap_v = cap_violation.max()
                 last = (rp, rd, cap_v)
@@ -310,22 +402,39 @@ class TVMCNFPDHG:
                 if worsening:
                     xb_new, Xb_new, yb_new = x_new, X_new, y_new
                 best = torch.minimum(best, current)
-                if verbose:
-                    obj = self.objective(x_new, X_new).item()
-                    print(f"Iter {it + 1:7d} | r_p={rp.item():.3e} | r_d={rd.item():.3e} "
-                          f"| cap={cap_v.item():.3e} | obj={obj:.6e} "
-                          f"| pweight={pweight.item():.3e}", flush=True)
+                if track_details:
+                    stats = {"primal": rp, "dual": rd, "capacity_violation": cap_v,
+                             "objective": self.objective(x_new, X_new), "pweight": pweight,
+                             **detail}
+                    stats = dict(zip(stats, torch.stack(tuple(stats.values())).tolist()))
+                    last_detail = {key: stats[key] for key in detail}
+                    if verbose:
+                        print(f"Iter {it + 1:7d} | r_p={stats['primal']:.3e} "
+                              f"| r_d={stats['dual']:.3e} "
+                              f"| cap={stats['capacity_violation']:.3e} "
+                              f"| obj={stats['objective']:.6e} | pweight={stats['pweight']:.3e}",
+                              flush=True)
+                        print(f"ResidualDetail iter={it + 1:7d} | " + " | ".join(
+                            f"{key}={value:.3e}" for key, value in last_detail.items()),
+                            flush=True)
+                    if checkpoint_callback is not None:
+                        checkpoint_callback({"iteration": it + 1, **stats})
                 # The same checkpoint transfer also decides early stopping.
                 if converged_now:
                     converged = True
                     # Return the same iterate whose residuals and objective were checked.
                     x, X, y, nu, lam = x_new, X_new, y_new, nu_new, lam_new
                     break
-                ratio = rp_abs / (rd_abs + 1e-12)
-                multiplier = torch.where(ratio > 1.25, scaling,
-                                         torch.where(ratio < 0.8, inverse_scaling, one))
-                pweight = (pweight * multiplier).clamp(1e-5, 1e5)
-                tau, sigma = eta_t / pweight, eta_t * pweight
+                if self.weight_update_scaling > 0 and it < max_iter - 1:
+                    if cap_dual_x is None:
+                        cap_dual_x = self._capacity_transpose(lam_new)
+                    ratio = self._weight_balance_ratio(
+                        x_new, X_new, y_new, nu_new, cap_dual_x, bal_new, cap_new, cap_v)
+                    multiplier = torch.where(ratio > 1.25, scaling,
+                                             torch.where(ratio < 0.8, inverse_scaling, one))
+                    pweight = (pweight * multiplier).clamp(1e-5, 1e5)
+                    tau, sigma = eta_t / pweight, eta_t * pweight
+                del cap_dual_x
             x, X, y, nu, lam = x_new, X_new, y_new, nu_new, lam_new
             xb, Xb, yb = xb_new, Xb_new, yb_new
         if self.device.type == "cuda":
@@ -337,6 +446,8 @@ class TVMCNFPDHG:
                 "objective": self.objective(x, X).item(),
                 "iterations": it + 1, "converged": converged,
                 "solver_time_s": solve_time}
+        if last_detail is not None:
+            info.update(last_detail)
         if verbose:
             print(f"{'Converged' if converged else 'Stopped'} after {info['iterations']} iterations: {info}")
         return x, X, y, nu.view(self.Q, self.H + 1, self.N), lam.view(self.H, self.M), info
@@ -354,7 +465,7 @@ if __name__ == "__main__":
     parser.add_argument("--check-interval", type=int, default=100)
     parser.add_argument("--eta", type=float, default=0.95)
     parser.add_argument("--pweight-log-step", type=float, default=DEFAULT_PWEIGHT_LOG_STEP,
-                        help="step size for changes to log(pweight), with 0 disabling adaptation")
+                        help="log(pweight) step for normalized balancing (0 disables adaptation)")
     parser.add_argument("--verbose", action="store_true",
                         help="print iteration progress at each residual check")
     args = parser.parse_args()
@@ -373,7 +484,8 @@ if __name__ == "__main__":
     solver.create_data_from_problem(data)
     print(f"Problem={args.problem} factor={metadata.get('factor')} seed={metadata.get('seed')} "
           f"N={data['num_nodes']} M={len(data['edge_src'])} Q={len(data['batch_demand'])} "
-          f"H={data['horizon']} device={args.device} pweight_log_step={args.pweight_log_step}",
+          f"H={data['horizon']} device={args.device} "
+          f"pweight_balance=normalized pweight_log_step={args.pweight_log_step}",
           flush=args.verbose)
     x, X, y, _, _, info = solver.pdhg_solve(
         max_iter=args.max_iter, tol=args.tol, check_interval=args.check_interval,

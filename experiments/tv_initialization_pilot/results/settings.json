@@ -1,0 +1,33 @@
+{
+  "torch": "2.5.1+cu121",
+  "cuda": "12.1",
+  "gpu": "NVIDIA GeForce RTX 4090",
+  "device": "cuda:0",
+  "dtype": "float64",
+  "compiled": true,
+  "compiler_warmup": "one PDHG step on zero initial iterates per topology",
+  "methods": [
+    "cold",
+    "original",
+    "price-calibrated",
+    "capacity-repaired"
+  ],
+  "cases": [
+    "abilene",
+    "geant",
+    "germany50"
+  ],
+  "seed": 1,
+  "initialization": {
+    "batches": 10,
+    "capacity_price_scale": 2.0,
+    "pweight_log_step": 0.05
+  },
+  "solver": {
+    "tol": 0.01,
+    "check_interval": 100,
+    "eta": 0.95,
+    "residual_mode": "abs",
+    "overrelax_rho": 1.0
+  }
+}

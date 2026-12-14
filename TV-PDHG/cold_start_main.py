@@ -108,7 +108,8 @@ def main(argv=None):
           f"N={data['num_nodes']} M={len(data['edge_src'])} "
           f"Q={len(data['batch_demand'])} H={data['horizon']} "
           f"dtype={args.dtype} device={args.device} residual_mode={args.residual_mode} "
-          f"compiled={args.compile_step}")
+          f"compiled={args.compile_step} "
+          f"pweight_balance=normalized pweight_log_step={solver.weight_update_scaling}")
     if args.compile_step:
         solver.pdhg_step_fn = torch.compile(solver.pdhg_step_fn, dynamic=True)
     x, X, y, _, _, info = solver.pdhg_solve(
